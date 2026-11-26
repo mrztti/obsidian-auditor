@@ -232,7 +232,6 @@ export const proposeChangesTool: AgentTool = {
 									toeReady: { type: Type.BOOLEAN },
 								},
 							},
-							addComments: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Single-line comments to append (dated automatically). Comments are append-only.' },
 						},
 						required: ['number'],
 					},
@@ -243,24 +242,58 @@ export const proposeChangesTool: AgentTool = {
 	},
 	label: () => 'Preparing changes for your review',
 	run: async (args, ctx) => {
-		const parsed = ctx.controls.parseChanges(args.changes);
+		// The agent never writes control comments — those belong to the user (and the plugin's own notes). Strip any the
+		// model sends anyway so no comment-only "general" review card is created (it doubled the cards, and the reason prompts, per control).
+		const sanitized = (Array.isArray(args.changes) ? args.changes : []).map((c) => {
+			const { addComments: _dropped, ...rest } = (c ?? {}) as Record<string, unknown>;
+			const fields = { ...((rest.fields ?? {}) as Record<string, unknown>) };
+			delete fields.comments;
+			return { ...rest, fields };
+		});
+		const parsed = ctx.controls.parseChanges(sanitized);
 		if ('error' in parsed) return { ok: false, output: { error: parsed.error }, summary: `Invalid proposal: ${parsed.error}` };
 		const resolved = ctx.controls.resolve(parsed.changes);
 		if (resolved.length === 0) return { ok: false, output: { error: 'None of the proposed values differ from the current content — nothing to change.' }, summary: 'Proposal contained no actual changes' };
 
+		// Reviewer mode: strictly one in-scope control per proposal.
+		if (ctx.scopeControls) {
+			const outOfScope = resolved.filter((c) => !ctx.scopeControls!.includes(c.number)).map((c) => c.number);
+			if (outOfScope.length > 0) {
+				return {
+					ok: false,
+					output: { error: `You may only propose changes to ${ctx.scopeControls.join(', ')} in this task — not ${outOfScope.join(', ')}. Remove them and propose again.` },
+					summary: `Blocked: out of scope (${outOfScope.join(', ')})`,
+				};
+			}
+			const undrafted: string[] = [];
+			for (const c of resolved) {
+				for (const f of c.changedFields) {
+					const stage = f === 'comments' ? undefined : STAGE_FOR_FIELD[f];
+					if (stage && !ctx.hasDraft(c.number, stage) && !undrafted.includes(`${c.number} (${STAGE_LABEL[stage]})`)) undrafted.push(`${c.number} (${STAGE_LABEL[stage]})`);
+				}
+			}
+			if (undrafted.length > 0) {
+				return {
+					ok: false,
+					output: { error: `Conclusions/ratings must be written with prepare_control_conclusion (passing the reviewer's notes as requestedChanges) and then QA'd before proposing. No draft this run for: ${undrafted.join(', ')}.` },
+					summary: `Blocked: not drafted via prepare_control_conclusion (${undrafted.join(', ')})`,
+				};
+			}
+		}
+
 		const touchesStatus = resolved.some((c) => c.changedFields.some((f) => (STATUS_FIELDS as readonly string[]).includes(f)));
-		if (touchesStatus && !ctx.strictRevision && !ctx.hasCurrentEvidence()) {
+		if (touchesStatus && !ctx.hasCurrentEvidence()) {
 			return {
 				ok: false,
 				output: {
-					error: 'This proposal changes a conclusion or rating, but this run has not looked at any current evidence — call search_documents (or list_documents/read_document) against "evidence" and/or "interviewEvidence", or get_session_plan, first. Reference reports (search_reference_style) are wording examples only and do not satisfy this — they never establish current compliance or remediation status.',
+					error: 'This proposal changes a conclusion or rating, but this run has not looked at any current evidence — call search_documents (or list_documents/read_document) against "evidence" and/or "interviewEvidence", first. Reference reports (search_reference_style) are wording examples only and do not satisfy this — they never establish current compliance or remediation status.',
 				},
 				summary: 'Blocked: no current evidence gathered for a conclusion/rating change',
 			};
 		}
 
 		const missingQa: string[] = [];
-		for (const c of ctx.strictRevision ? [] : resolved) {
+		for (const c of resolved) {
 			const stages = new Set(c.changedFields.map((f) => (f === 'comments' ? undefined : STAGE_FOR_FIELD[f])).filter((s): s is DraftStage => s !== undefined));
 			for (const stage of stages) {
 				if (!ctx.hasQaReview(c.number, stage)) missingQa.push(`${c.number} (${STAGE_LABEL[stage]})`);
@@ -297,10 +330,8 @@ export const proposeChangesTool: AgentTool = {
 				saved,
 				rejectedByUser: rejectedItems.map((s) => ({ controlNumber: s.controlNumber, stage: s.stage, comment: decision.comments[s.key] ?? '' })),
 				...(failed.length > 0 ? { failedToSave: failed } : {}),
-				nextStep: ctx.strictRevision
-					? 'Do not propose anything further. Write the short final summary: for each control, what was changed, and what was left unchanged and why.'
-					: saved.length === 0 || rejectedItems.length > 0 || failed.length > 0
-					? 'Some items were not saved. For each entry in rejectedByUser, use its "comment" as the requestedChanges when re-drafting ONLY that control/stage with prepare_control_conclusion — do not touch or re-propose anything that already saved. Re-run QA only for what changed, then propose again. If nothing is listed in rejectedByUser either, the run was stopped before a decision — stop as well.'
+				nextStep: saved.length === 0 || rejectedItems.length > 0 || failed.length > 0
+					? 'Some items were not saved. For each entry in rejectedByUser that has a non-empty "comment", use it as the requestedChanges when re-drafting ONLY that control/stage with prepare_control_conclusion. An entry with an EMPTY comment means the user declined to give a reason — do not redraft it blind; leave it as is and mention it in your summary. Never touch or re-propose anything that already saved. Re-run QA only for what changed, then propose again. If nothing is listed in rejectedByUser either, the run was stopped before a decision — stop as well.'
 					: 'All changes saved. Write a short final summary for the user.',
 			},
 			summary: `Saved ${saved.length}${rejectedItems.length > 0 ? `, rejected ${rejectedItems.length}` : ''}${failed.length > 0 ? `, failed ${failed.length}` : ''}`,

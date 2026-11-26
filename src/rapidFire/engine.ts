@@ -1,4 +1,5 @@
 import type AuditorPlugin from '../main';
+import type { StageWritingRules } from '../geminiGenerate';
 import { ControlStore } from '../agent/controlStore';
 import type { ControlChange, DraftStage } from '../agent/types';
 import { computeStepUsage, sumUsage, type StepUsage } from '../agent/usage';
@@ -58,6 +59,10 @@ export class RapidFireEngine {
 	private async callModel<T>(fn: () => Promise<T>): Promise<T> {
 		await this.plugin.rapidFireRateLimiter.acquire();
 		return fn();
+	}
+
+	private writingRules(): StageWritingRules {
+		return { stage1: this.plugin.settings.defaultWritingRules, stage2: this.plugin.settings.defaultStage2WritingRules };
 	}
 
 	private setState(item: RapidFireItem, state: RapidFireState, host: RapidFireEngineHost): void {
@@ -272,7 +277,7 @@ export class RapidFireEngine {
 		const toDraft = batch.items.filter((i) => i.state === 'ready_to_draft');
 		const { found } = await this.controls.load([...new Set(toDraft.map((i) => i.controlNumber))]);
 		const byNumber = new Map(found.map((e) => [e.record.number, e.record]));
-		const writingRules = this.plugin.settings.defaultWritingRules;
+		const writingRules = this.writingRules();
 		const maxPerCall = Math.max(1, this.plugin.settings.rapidFireMaxControlsPerModelCall);
 
 		for (let i = 0; i < toDraft.length; i += maxPerCall) {
@@ -320,7 +325,7 @@ export class RapidFireEngine {
 		return true;
 	}
 
-	private async retryDraftItem(batch: RapidFireBatch, item: RapidFireItem, controlText: string, writingRules: string, host: RapidFireEngineHost, attempt = 1): Promise<boolean> {
+	private async retryDraftItem(batch: RapidFireBatch, item: RapidFireItem, controlText: string, writingRules: StageWritingRules, host: RapidFireEngineHost, attempt = 1): Promise<boolean> {
 		if (attempt > MAX_ITEM_RETRIES) return false;
 		this.setState(item, 'drafting', host);
 		const model = item.escalated ? this.plugin.settings.boostedModel.trim() || undefined : undefined;
@@ -354,7 +359,7 @@ export class RapidFireEngine {
 	// ─── Phase 4: batch QA (FR-8.6) ─────────────────────────────────────────
 	private async runPhase4(batch: RapidFireBatch, host: RapidFireEngineHost): Promise<boolean> {
 		const profile = this.plugin.settings.writingStyleProfile;
-		const writingRules = { stage1: this.plugin.settings.defaultWritingRules, stage2: this.plugin.settings.defaultStage2WritingRules };
+		const writingRules = this.writingRules();
 		if (!profile || !profile.name.trim()) {
 			// FR-3.3: never silently skip QA — pause visibly so "stuck forever with no explanation" can't
 			// happen (a prior version returned true here with items untouched, which left every item
@@ -423,7 +428,7 @@ export class RapidFireEngine {
 			const byNumber = new Map(found.map((e) => [e.record.number, e.record]));
 			for (const item of failed) {
 				if (!this.checkBudgets(batch, host)) return false;
-				const redrafted = await this.retryDraftItem(batch, item, byNumber.get(item.controlNumber)?.control ?? '', this.plugin.settings.defaultWritingRules, host);
+				const redrafted = await this.retryDraftItem(batch, item, byNumber.get(item.controlNumber)?.control ?? '', writingRules, host);
 				if (!redrafted) { this.block(item, 'Redraft after QA failure did not succeed', host); continue; }
 				const model = this.plugin.settings.boostedModel.trim() || undefined; // already escalated by the failure itself
 				const { results, usage } = await this.callModel(() => this.plugin.geminiGenerate.qaReviewConclusionsBatch(

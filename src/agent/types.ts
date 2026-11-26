@@ -111,9 +111,9 @@ export interface ApprovalDecision {
 	approved: string[];
 	rejected: string[];
 	/**
-	 * Per-item (`ReviewItem.key`) comment — required by the review UI for every rejected item (so a
-	 * refinement pass always has something concrete to act on), optional for an accepted one. A key
-	 * with no comment is simply absent, not an empty string.
+	 * Per-item (`ReviewItem.key`) comment, optional for every item. A key with no comment is simply
+	 * absent, not an empty string. A rejected item left without one does NOT block the review and is
+	 * never asked about again — it just carries no reason (and is not redrafted blind).
 	 */
 	comments: Record<string, string>;
 }

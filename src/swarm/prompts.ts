@@ -30,7 +30,7 @@ MEMORY: use remember_fact sparingly, for something genuinely durable (confirmed 
 - Match the language, tone and structure of the control's existing conclusions/comments.
 - Ratings: ${CONTROL_RATINGS.filter(Boolean).map((r) => `"${r}"`).join(', ')} — C = conform, C* = conform with observation, NC = non-conform with recommendation, - = not applicable. "" = not yet rated.
 - Statuses: ${CONTROL_STATUSES.join(', ')}.
-- Comments are append-only, one line each, dated automatically.
+- NEVER add or edit control comments — they belong to the user. Read existing comments for context only.
 - Control numbers are identifiers: copy them exactly.
 
 Keep replies concise.`;

@@ -8,38 +8,20 @@ import {
 	statusSlug,
 	type ControlRecord,
 } from './controlNote';
-import { ExcelLinkModal, confirmExcelOverwrite } from './excelLinkModal';
-import { isExcelLinkConfigured, previewSyncFromExcel, syncFromExcel, syncToExcel } from './excelLink';
+import { ExcelLinkModal } from './excelLinkModal';
+import { resolveSyncConflicts } from './excelConflictModal';
+import { applySyncFromExcel, isExcelLinkConfigured, planSyncFromExcel, syncToExcel } from './excelLink';
 import { EvidenceGoalsModal } from './evidenceGoalsModal';
 import { ExportControlsModal } from './exportControlsModal';
 import { SwarmExportModal } from './swarm/exportModal';
 import type { DraftStage } from './agent/draftQueue';
+import { READINESS_LABELS, ratingClass, readinessState, renderControlsList, type ListSelection } from './controlsListView';
 
 export const CONTROLS_VIEW_TYPE = 'auditor-controls-view';
 
 const QUEUE_BUTTON_LABEL: Record<DraftStage, { add: string; queued: string }> = {
 	stage1: { add: 'Add stage 1 to queue', queued: 'Queued for stage 1 (click to remove)' },
 	stage2: { add: 'Add stage 2 to queue', queued: 'Queued for stage 2 (click to remove)' },
-};
-
-function ratingClass(rating: string): string {
-	if (rating === 'NC') return 'auditor-rating-nc';
-	if (rating === 'C*') return 'auditor-rating-cstar';
-	if (rating === 'C') return 'auditor-rating-c';
-	if (rating === '-') return 'auditor-rating-na';
-	return 'auditor-rating-none';
-}
-
-/** Conclusion state for the "ready" chips: empty (nothing written), draft (written but not marked ready), or ready (explicitly marked). */
-function readinessState(conclusion: string, ready: boolean): 'empty' | 'draft' | 'ready' {
-	if (ready) return 'ready';
-	return conclusion.trim() ? 'draft' : 'empty';
-}
-
-const READINESS_LABELS: Record<ReturnType<typeof readinessState>, string> = {
-	empty: 'Empty',
-	draft: 'Draft',
-	ready: 'Ready',
 };
 
 /**
@@ -145,6 +127,10 @@ export class ControlsView extends ItemView {
 	private reload: () => Promise<void> = async () => {};
 	/** One `sync()` closure per currently-rendered queue button, re-run whenever the queue changes elsewhere (e.g. cleared/launched from the chat) so these cards stay truthful without a full grid reload. Reset on every grid rebuild. */
 	private queueButtonSyncs: (() => void)[] = [];
+	/** Cards (default) or the compact selectable list — see `controlsListView.ts`. */
+	private viewMode: 'cards' | 'list' = 'cards';
+	/** List-mode selection, kept across filter changes and re-renders. */
+	private listSelection: ListSelection = { selected: new Set(), anchor: null };
 
 	constructor(leaf: WorkspaceLeaf, plugin: AuditorPlugin) {
 		super(leaf);
@@ -263,6 +249,16 @@ export class ControlsView extends ItemView {
 		setIcon(syncToExcelBtn, 'arrow-up-from-line');
 		const refreshBtn = filtersRow.createEl('button', { cls: 'clickable-icon', attr: { 'aria-label': 'Refresh' } });
 		setIcon(refreshBtn, 'refresh-cw');
+		const viewToggle = filtersRow.createDiv('auditor-controls-view-toggle');
+		const cardsBtn = viewToggle.createEl('button', { cls: 'clickable-icon', attr: { 'aria-label': 'Card view' } });
+		setIcon(cardsBtn, 'layout-grid');
+		const listBtn = viewToggle.createEl('button', { cls: 'clickable-icon', attr: { 'aria-label': 'List view: see stage status and select controls for the drafting queue' } });
+		setIcon(listBtn, 'list');
+		const syncViewToggle = () => {
+			cardsBtn.toggleClass('is-active', this.viewMode === 'cards');
+			listBtn.toggleClass('is-active', this.viewMode === 'list');
+		};
+		syncViewToggle();
 
 		let allEntries: { file: TFile; record: ControlRecord }[] = [];
 		const filters = emptyFilters();
@@ -342,6 +338,17 @@ export class ControlsView extends ItemView {
 				this.showStatus(grid, 'No controls found.');
 				return;
 			}
+			if (this.viewMode === 'list') {
+				renderControlsList(
+					grid,
+					filtered,
+					this.plugin,
+					this.listSelection,
+					(sync) => { sync(); this.queueButtonSyncs.push(sync); },
+					(entry) => { void this.plugin.openControlDetail(entry.file, entry.record); },
+				);
+				return;
+			}
 			for (const entry of filtered) this.renderControlCard(grid, entry, load);
 		};
 
@@ -404,6 +411,13 @@ export class ControlsView extends ItemView {
 		refreshBtn.addEventListener('click', () => {
 			void load();
 		});
+		const setMode = (mode: 'cards' | 'list') => {
+			this.viewMode = mode;
+			syncViewToggle();
+			applyFilter();
+		};
+		cardsBtn.addEventListener('click', () => setMode('cards'));
+		listBtn.addEventListener('click', () => setMode('list'));
 		excelLinkBtn.addEventListener('click', () => {
 			new ExcelLinkModal(this.app, this.plugin, () => {
 				void load();
@@ -418,11 +432,20 @@ export class ControlsView extends ItemView {
 				}
 				syncFromExcelBtn.disabled = true;
 				try {
-					const { toOverwrite, toCreate } = await previewSyncFromExcel(this.plugin);
-					const proceed = await confirmExcelOverwrite(this.app, toOverwrite, toCreate);
-					if (!proceed) return;
-					const result = await syncFromExcel(this.plugin);
-					new Notice(`Auditor: synced from Excel — ${result.updated} updated, ${result.created} created${result.failed.length > 0 ? `, ${result.failed.length} failed` : ''}.`);
+					// Nothing is written until the plan is settled: safe rows import automatically, conflicts need the user's per-control choice.
+					const plan = await planSyncFromExcel(this.plugin);
+					let decisions = new Map<string, 'mine' | 'theirs'>();
+					if (plan.conflicts.length > 0) {
+						const chosen = await resolveSyncConflicts(this.app, plan.conflicts, { autoImports: plan.imports.length, keptMine: plan.keptMine.length, sheetFileModified: plan.sheetFileModified });
+						if (!chosen) return;
+						decisions = chosen;
+					}
+					const result = await applySyncFromExcel(this.plugin, plan, decisions);
+					const bits = [`${result.updated} updated`, `${result.created} created`];
+					if (result.keptMine > 0) bits.push(`${result.keptMine} kept (your newer version)`);
+					if (result.skippedConflicts > 0) bits.push(`${result.skippedConflicts} conflict(s) left untouched`);
+					if (result.failed.length > 0) bits.push(`${result.failed.length} failed`);
+					new Notice(`Auditor: synced from Excel — ${bits.join(', ')}.`);
 					await load();
 				} catch (e) {
 					new Notice(`Auditor: sync from Excel failed — ${String(e)}`);
@@ -441,7 +464,8 @@ export class ControlsView extends ItemView {
 				syncToExcelBtn.disabled = true;
 				try {
 					const result = await syncToExcel(this.plugin);
-					new Notice(`Auditor: synced to Excel — ${result.updated} row(s) updated${result.notInSheet > 0 ? `, ${result.notInSheet} control(s) not found in the sheet (skipped)` : ''}.`);
+					const skipped = result.skipped.length;
+					new Notice(`Auditor: synced to Excel — ${result.updated} row(s) updated, ${result.unchanged} already identical${result.notInSheet > 0 ? `, ${result.notInSheet} not found in the sheet` : ''}.${skipped > 0 ? ` ${skipped} NOT written because the spreadsheet has newer edits (${result.skipped.slice(0, 5).map((x) => x.number).join(', ')}${skipped > 5 ? '…' : ''}) — run Sync from Excel first.` : ''}`, skipped > 0 ? 15000 : 5000);
 				} catch (e) {
 					new Notice(`Auditor: sync to Excel failed — ${String(e)}`);
 				} finally {

@@ -1,6 +1,6 @@
 import { Type } from '@google/genai';
 import { AGENT_WRITABLE_CATEGORIES } from '../memory';
-import type { MemoryCategory } from '../../settings';
+import type { AgentMemoryItem, MemoryCategory } from '../../settings';
 import { str, type AgentTool } from './types';
 
 /**
@@ -49,26 +49,42 @@ export const recallMemoryTool: AgentTool = {
 	declaration: {
 		name: 'recall_memory',
 		description:
-			'Search persistent agent memory — durable facts carried over from earlier chat sessions (engagement/control-framework metadata, accepted conclusions/decisions, confirmed document facts, thematic evidence maps). Check this BEFORE researching something that may already be known, to avoid repeating work; it is never a substitute for verifying CURRENT compliance status from current evidence.',
+			'Semantic search over persistent agent memory — durable facts carried over from earlier chat sessions (engagement/control-framework metadata, accepted conclusions/decisions incl. reviewer rejections and why, confirmed document facts, thematic evidence maps). Describe what you are looking for in natural language in `query`; items come back ranked by relevance with a similarity score. YOU decide how many you need with `limit` (omit it to get every live item, ranked). Check this BEFORE researching something that may already be known; it is never a substitute for verifying CURRENT compliance status from current evidence.',
 		parameters: {
 			type: Type.OBJECT,
 			properties: {
-				category: { type: Type.STRING, description: 'Optional: limit to one category.' },
-				text: { type: Type.STRING, description: 'Optional: substring to match against the fact/provenance.' },
+				query: { type: Type.STRING, description: 'What you want to recall, in natural language (e.g. "reviewer rejections about access review conclusions"). Results are ranked by semantic relevance to this.' },
+				limit: { type: Type.INTEGER, description: 'How many of the most relevant items to return. Small for a focused lookup, larger for a broad sweep. Omit to return all matching items.' },
+				category: { type: Type.STRING, description: 'Optional: restrict to one category.' },
+				text: { type: Type.STRING, description: 'Optional exact filter: only items whose fact/provenance contains this substring.' },
 			},
 		},
 	},
-	label: (a) => `Recalling memory${str(a.text) ? `: ${str(a.text)}` : ''}`,
-	run: (args, ctx) => {
-		const category = str(args.category) as MemoryCategory | '';
-		const items = ctx.memory.query({ category: category || undefined, text: str(args.text) || undefined });
-		return Promise.resolve({
+	label: (a) => `Recalling memory${str(a.query) || str(a.text) ? `: ${str(a.query) || str(a.text)}` : ''}`,
+	run: async (args, ctx) => {
+		const category = (str(args.category) as MemoryCategory | '') || undefined;
+		const query = str(args.query).trim();
+		const text = str(args.text).trim().toLowerCase();
+		const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1, Math.floor(args.limit)) : undefined;
+
+		let ranked: { item: AgentMemoryItem; score?: number }[];
+		if (query) {
+			ranked = await ctx.memory.search(query, { category });
+		} else {
+			// No query: nothing to rank by, so list in the order written (oldest first is meaningless to the agent; newest first is).
+			ranked = ctx.memory.query({ category }).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((item) => ({ item }));
+		}
+		if (text) ranked = ranked.filter(({ item }) => item.content.toLowerCase().includes(text) || item.provenance.toLowerCase().includes(text));
+		const total = ranked.length;
+		if (limit !== undefined) ranked = ranked.slice(0, limit);
+		return {
 			output: {
-				count: items.length,
-				items: items.map((m) => ({ id: m.id, category: m.category, content: m.content, provenance: m.provenance, version: m.version, createdAt: m.createdAt })),
-				...(items.length === 0 ? { hint: 'Nothing remembered yet for this — research it normally.' } : {}),
+				count: ranked.length,
+				totalMatching: total,
+				items: ranked.map(({ item: m, score }) => ({ id: m.id, category: m.category, content: m.content, provenance: m.provenance, version: m.version, createdAt: m.createdAt, ...(score !== undefined ? { relevance: Number(score.toFixed(3)) } : {}) })),
+				...(ranked.length === 0 ? { hint: 'Nothing remembered yet for this — research it normally.' } : {}),
 			},
-			summary: `${items.length} memory item(s) recalled`,
-		});
+			summary: `${ranked.length} memory item(s) recalled`,
+		};
 	},
 };

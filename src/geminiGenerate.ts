@@ -793,6 +793,25 @@ const CONTROL_SELECTION_SCHEMA: Schema = {
 	required: ['limit', 'selected'],
 };
 
+/** The configured writing rules per stage — Stage 1 (ToD) and Stage 2 (ToE) each have their own, set in Auditor settings. */
+export interface StageWritingRules {
+	stage1: string;
+	stage2: string;
+}
+
+/**
+ * Renders the writing rules for exactly the stages being drafted, each under its own heading. Every
+ * drafting prompt goes through this so the explicit rules are ALWAYS sent, for every stage in the
+ * call — previously a call drafting both stages sent only the Stage 1 rules, and a batch of Stage 2
+ * items sent the Stage 1 rules too.
+ */
+function writingRulesBlock(stages: DraftStage[], rules: StageWritingRules): string {
+	const wanted: DraftStage[] = (['stage1', 'stage2'] as const).filter((s) => stages.includes(s));
+	return wanted
+		.map((s) => `${s === 'stage1' ? 'Stage 1 (ToD)' : 'Stage 2 (ToE)'} writing rules:\n${rules[s].trim() || '(none configured)'}`)
+		.join('\n\n');
+}
+
 export class GeminiGenerate {
 	private ai: GoogleGenAI;
 	private model: string;
@@ -1199,7 +1218,7 @@ export class GeminiGenerate {
 		cachedEvidenceContext: string,
 		priorConclusion: string,
 		requestedChanges: string[],
-		writingRules: string,
+		writingRules: StageWritingRules,
 		guidance: string,
 		model?: string,
 	): Promise<{ thinking: string; stages: PreparedConclusionStage[]; usage: GenerateContentResponse['usageMetadata'] }> {
@@ -1241,8 +1260,7 @@ export class GeminiGenerate {
 			'conclusion as settled fact. A stated gap is always preferable to a hallucinated conclusion —',
 			'never extrapolate from adjacent or loosely related evidence to fill a gap.',
 			'',
-			'Writing rules:',
-			writingRules,
+			writingRulesBlock(stages, writingRules),
 			'',
 			...(guidance ? ['Additional guidance for this control:', guidance, ''] : []),
 			'Control:',
@@ -1532,7 +1550,7 @@ export class GeminiGenerate {
 	async draftConclusionsBatch(
 		items: BatchDraftItemInput[],
 		evidenceContextByItem: Record<string, string>,
-		writingRules: string,
+		writingRules: StageWritingRules,
 		model?: string,
 	): Promise<{ thinking: string; results: BatchDraftItemResult[]; usage: GenerateContentResponse['usageMetadata'] }> {
 		const itemsBlock = items
@@ -1566,8 +1584,7 @@ export class GeminiGenerate {
 			'',
 			'You MUST follow the writing rules below exactly for phrasing and structure.',
 			'',
-			'Writing rules:',
-			writingRules,
+			writingRulesBlock(items.map((it) => it.stage), writingRules),
 			'',
 			'Items:',
 			itemsBlock,

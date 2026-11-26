@@ -2,7 +2,6 @@ import { ApiError, type Content, type Part } from '@google/genai';
 import type AuditorPlugin from '../main';
 import { ControlStore } from '../agent/controlStore';
 import type { AgentMemoryStore } from '../agent/memory';
-import { SessionPlanStore } from '../agent/sessionPlanStore';
 import type { AgentTool, ToolContext, ToolResult } from '../agent/tools/types';
 import type { AgentHost, AgentPlan, ContextStatus, ContextUsageSnapshot, ExecutionSnapshot } from '../agent/types';
 import { computeStepUsage, sumUsage, type ModelTier, type StepUsage } from '../agent/usage';
@@ -44,7 +43,7 @@ function isRetryableProviderError(e: unknown): boolean {
 const delay = (ms: number): Promise<void> => new Promise((resolve) => window.setTimeout(resolve, ms));
 
 /** Tool responses whose most recent occurrence is never elided by compaction — they carry rejected-review comments, QA findings or unresolved issues that FR-6.4 explicitly requires compaction to preserve. */
-const CRITICAL_TOOL_NAMES = new Set(['propose_control_changes', 'propose_session_plan_changes', 'qa_review_conclusions_batch', 'qa_review_conclusion', 'prepare_control_conclusion']);
+const CRITICAL_TOOL_NAMES = new Set(['propose_control_changes', 'qa_review_conclusions_batch', 'qa_review_conclusion', 'prepare_control_conclusion']);
 /** The most recent this many `Content` entries are never touched by compaction, regardless of size — "current execution state" per FR-6.4. */
 const PRESERVE_RECENT_ENTRIES = 6;
 
@@ -74,8 +73,6 @@ export interface RoleAgentOptions {
 	systemPrompt: string;
 	/** This agent's own scoped memory — see `ToolContext.memory`. */
 	memory: AgentMemoryStore;
-	/** Strict-revision mode (the Reviewer's "apply notes" agent): no plan is demanded up front, and `propose_control_changes` skips the evidence / QA gates meant for drafting — the reviewer's notes are the instruction. */
-	strictRevision?: boolean;
 }
 
 /**
@@ -98,11 +95,13 @@ export class RoleAgent {
 	private toolsByName: Map<string, AgentTool>;
 	private systemPrompt: string;
 	private memory: AgentMemoryStore;
-	private strictRevision: boolean;
+	/** When set, `propose_control_changes` only accepts these controls, and every conclusion/rating change must have gone through `prepare_control_conclusion` and QA first — see `ToolContext.scopeControls`. */
+	private scopeControls: string[] | null = null;
+	/** `"<controlNumber>:<stage>"` pairs drafted via `prepare_control_conclusion` this run — reset per run. */
+	private drafted = new Set<string>();
 	private history: Content[] = [];
 	private plan: AgentPlan | null = null;
 	private controls: ControlStore;
-	private sessionPlans: SessionPlanStore;
 	private steering: string[] = [];
 	private stopped = false;
 	private running = false;
@@ -127,9 +126,7 @@ export class RoleAgent {
 		this.toolsByName = new Map(options.tools.map((t) => [t.declaration.name ?? '', t]));
 		this.systemPrompt = options.systemPrompt;
 		this.memory = options.memory;
-		this.strictRevision = options.strictRevision ?? false;
 		this.controls = new ControlStore(plugin);
-		this.sessionPlans = new SessionPlanStore(plugin, this.controls);
 	}
 
 	get isRunning(): boolean {
@@ -156,13 +153,25 @@ export class RoleAgent {
 		return `Objective: ${plan.objective || '(none stated)'}. ${done}/${steps.length} plan steps done, ${stateText}. Recent actions: ${recent}.`;
 	}
 
+	/** Restricts the next run(s) to these controls (null = unrestricted) — used by the Reviewer to force one control at a time. */
+	setScope(controls: string[] | null): void {
+		this.scopeControls = controls;
+	}
+
+	/** Starts a fresh task: clears the conversation, plan and snapshots but keeps the session's usage totals, so a multi-task session still reports one running total. */
+	startNewTask(): void {
+		this.history = [];
+		this.plan = null;
+		this.steering = [];
+		this.controls.resetSnapshots();
+	}
+
 	/** Forgets the conversation and plan. */
 	reset(): void {
 		this.history = [];
 		this.plan = null;
 		this.steering = [];
 		this.controls.resetSnapshots();
-		this.sessionPlans.resetSnapshots();
 		this.sessionUsage = [];
 		this.totalSteps = 0;
 		this.lastCompactionAt = null;
@@ -190,9 +199,9 @@ export class RoleAgent {
 		this.plan = null;
 		this.evidenceGathered = false;
 		this.qaPassed.clear();
+		this.drafted.clear();
 		this.compactForContext();
 		this.controls.resetSnapshots();
-		this.sessionPlans.resetSnapshots();
 		this.history.push({ role: 'user', parts: [{ text: userText }] });
 
 		/** Recomputed once per model turn, just before calling it — see `currentTurnModel`. */
@@ -235,10 +244,11 @@ export class RoleAgent {
 			};
 		};
 		/** Boxed (rather than a bare `let`) so reading `.status` after `emitContext` runs isn't narrowed away to the initializer's literal type by TS's closure analysis. */
-		const contextState: { status: ContextUsageSnapshot['status'] } = { status: 'normal' };
+		const contextState: { status: ContextUsageSnapshot['status']; tokens: number } = { status: 'normal', tokens: 0 };
 		const emitContext = (currentTokens: number, estimated: boolean): ContextUsageSnapshot => {
 			const snapshot = buildContextSnapshot(currentTokens, estimated);
 			contextState.status = snapshot.status;
+			contextState.tokens = currentTokens;
 			host.emit({ type: 'context', scope: 'session', usage: snapshot });
 			return snapshot;
 		};
@@ -285,9 +295,8 @@ export class RoleAgent {
 			plugin: this.plugin,
 			agentId: this.agentId,
 			controls: this.controls,
-			sessionPlans: this.sessionPlans,
 			memory: this.memory,
-			strictRevision: this.strictRevision,
+			scopeControls: this.scopeControls,
 			host,
 			getPlan: () => this.plan,
 			setPlan: (plan) => {
@@ -298,6 +307,8 @@ export class RoleAgent {
 			markCurrentEvidence: () => { this.evidenceGathered = true; },
 			hasQaReview: (controlNumber, stage) => this.qaPassed.has(`${controlNumber}:${stage}`),
 			markQaReview: (controlNumber, stage) => { this.qaPassed.add(`${controlNumber}:${stage}`); },
+			hasDraft: (controlNumber, stage) => this.drafted.has(`${controlNumber}:${stage}`),
+			markDraft: (controlNumber, stage) => { this.drafted.add(`${controlNumber}:${stage}`); },
 			isBurnActive: () => burnActiveThisTurn,
 			recordUsage: (meta) => recordUsage(burnActiveThisTurn ? 'boosted' : 'base', meta),
 			callWithRecovery: withRecovery,
@@ -305,7 +316,7 @@ export class RoleAgent {
 		const declarations = this.tools.map((t) => t.declaration);
 		const systemPrompt = this.systemPrompt;
 		let nudges = 0;
-		let planEnforced = this.strictRevision;
+		let planEnforced = false;
 
 		try {
 			const unlimited = this.plugin.settings.disableAgentStepLimit;
@@ -320,12 +331,14 @@ export class RoleAgent {
 
 				// Context compaction (FR-6.4): triggered by the status computed from the LAST known token
 				// count, before spending another model call — never interrupts the user, just a passive note.
-				if (contextState.status === 'compaction_required') {
+				if (contextState.status === 'compaction_required' || (this.plugin.settings.softContextLimitTokens > 0 && contextState.tokens > this.plugin.settings.softContextLimitTokens)) {
 					const { before, after, duplicatesRemoved, elided } = this.compactForContext();
-					this.lastCompactionAt = new Date().toISOString();
-					this.lastCompactionStep = this.totalSteps;
-					host.emit({ type: 'compaction', beforeTokens: before, afterTokens: after, duplicatesRemoved, elided });
-					emitContext(after, true);
+					if (duplicatesRemoved + elided > 0) {
+						this.lastCompactionAt = new Date().toISOString();
+						this.lastCompactionStep = this.totalSteps;
+						host.emit({ type: 'compaction', beforeTokens: before, afterTokens: after, duplicatesRemoved, elided });
+						emitContext(after, true);
+					}
 				}
 
 				const currentStep = this.openPlanSteps().find((s) => s.status === 'in_progress');

@@ -1,6 +1,6 @@
 import { Notice } from 'obsidian';
 import type AuditorPlugin from '../main';
-import { RunView } from '../agent/chatPanel';
+import { RunView, createBurnIcon } from '../agent/chatPanel';
 import type { AgentHost } from '../agent/types';
 import { formatUsageLine } from '../agent/usage';
 import type { ReviewerData } from './reviewerData';
@@ -8,13 +8,13 @@ import { RevisionAgent } from './revisionAgent';
 
 let launchCounter = 0;
 
-/** The request that sends the revision agent through every selected control's review notes. */
-function buildApplyPrompt(items: { number: string; notes: string }[]): string {
-	const blocks = items.map((i, n) => `${n + 1}. Control ${i.number}\nReviewer notes:\n${i.notes.trim()}`);
+/** The request for ONE control — the agent is run once per control, never on a batch. */
+function buildApplyPrompt(item: { number: string; notes: string }): string {
 	return [
-		`Apply the following review notes to ${items.length === 1 ? 'this control' : `these ${items.length} controls`}, strictly as written, and nothing else.`,
+		`Apply the reviewer's notes to control ${item.number}. Gather the context you need, write the changes with prepare_control_conclusion, QA them, and propose them — for this control only.`,
 		'',
-		blocks.join('\n\n'),
+		`Reviewer notes for control ${item.number}:`,
+		item.notes.trim(),
 	].join('\n');
 }
 
@@ -30,6 +30,9 @@ export class ApplyTab {
 	private agent: RevisionAgent | null = null;
 	private run: RunView | null = null;
 	private excluded = new Set<string>();
+	/** Burn Mode for this tab's agent: quality-sensitive plan steps (drafting, QA) use the boosted model. Per-session UI state, same as the chat's. */
+	private burnModeEnabled = false;
+	private stopRequested = false;
 
 	constructor(private root: HTMLElement, private plugin: AuditorPlugin, private data: ReviewerData) {
 		this.listEl = root.createDiv('auditor-rv-apply-list');
@@ -40,6 +43,7 @@ export class ApplyTab {
 
 	dispose(): void {
 		this.run?.cancelPending('The Reviewer was closed.');
+		this.stopRequested = true;
 		this.agent?.stop();
 	}
 
@@ -79,9 +83,22 @@ export class ApplyTab {
 			text.createDiv({ text: item.notes.trim(), cls: 'auditor-rv-apply-row-notes' });
 		}
 
+		this.renderBurnModeToggle(this.listEl);
 		this.launchBtn = this.listEl.createEl('button', { cls: 'mod-cta auditor-rv-apply-launch' });
 		this.launchBtn.addEventListener('click', () => { void this.launch(); });
 		this.updateLaunch();
+	}
+
+	private renderBurnModeToggle(container: HTMLElement): void {
+		const hasBoostedModel = this.plugin.settings.boostedModel.trim() !== '';
+		const label = container.createEl('label', { cls: `auditor-burn-toggle${hasBoostedModel ? '' : ' is-disabled'}` });
+		if (!hasBoostedModel) label.setAttr('aria-label', 'Set a boosted model in Auditor settings to enable this');
+		const checkbox = label.createEl('input', { type: 'checkbox' });
+		checkbox.checked = this.burnModeEnabled;
+		checkbox.disabled = !hasBoostedModel;
+		createBurnIcon(label);
+		label.createSpan({ text: 'Burn Mode', cls: 'auditor-burn-toggle-text' });
+		checkbox.addEventListener('change', () => { this.burnModeEnabled = checkbox.checked; });
 	}
 
 	private selected(): { number: string; notes: string }[] {
@@ -104,43 +121,50 @@ export class ApplyTab {
 		}
 		const agent = new RevisionAgent(this.plugin, `reviewer-${++launchCounter}`);
 		this.agent = agent;
+		this.stopRequested = false;
 		this.runArea.empty();
 		const scroll = () => { this.runArea.scrollTo({ top: this.runArea.scrollHeight, behavior: 'smooth' }); };
-		const run = new RunView(this.runArea, this.plugin, () => {
-			run.cancelPending('The user stopped the run.');
-			run.setStatus('Stopping…');
-			agent.stop();
-		}, scroll);
-		this.run = run;
 		const sessionLine = this.runArea.createDiv('auditor-chat-session-usage auditor-agent-hidden');
 		this.updateLaunch();
 
-		const host: AgentHost = {
-			emit: (event) => {
-				if (event.type === 'plan') run.renderPlan(event.plan);
-				else if (event.type === 'note') run.addNote(event.text);
-				else if (event.type === 'tool_start') run.toolStart(event.id, event.label, event.burn);
-				else if (event.type === 'tool_end') run.toolEnd(event.id, event.ok, event.summary);
-				else if (event.type === 'usage') {
-					run.updateUsage(event.stepId, event.usage, event.runTotals);
-					sessionLine.removeClass('auditor-agent-hidden');
-					sessionLine.setText(`Session: ${formatUsageLine(event.sessionTotals)}`);
-				}
-				else if (event.type === 'context') run.updateContext(event.usage);
-				else if (event.type === 'compaction') run.noteCompaction(event.beforeTokens, event.afterTokens, event.duplicatesRemoved, event.elided);
-				else run.finish(event);
-			},
-			requestApproval: (proposal) => run.showProposal(proposal),
-			reportApplied: (outcomes) => run.showApplied(outcomes),
-			requestCheckpoint: (info) => run.showCheckpoint(info),
-			requestErrorRecovery: (info) => run.showErrorRecovery(info),
-		};
-		try {
-			await agent.run(buildApplyPrompt(items), host);
-		} finally {
-			this.updateLaunch();
+		// One control at a time: each gets its own fresh conversation, plan and review card, and the next
+		// control only starts once the previous one's write → QA → propose cycle has fully finished.
+		const completed: string[] = [];
+		for (const [index, item] of items.entries()) {
+			if (this.stopRequested) break;
+			this.runArea.createEl('h4', { text: `Control ${item.number} (${index + 1} of ${items.length})`, cls: 'auditor-rv-section' });
+			const run = new RunView(this.runArea, this.plugin, () => {
+				this.stopRequested = true;
+				run.cancelPending('The user stopped the run.');
+				run.setStatus('Stopping…');
+				agent.stop();
+			}, scroll);
+			this.run = run;
+			const host: AgentHost = {
+				emit: (event) => {
+					if (event.type === 'plan') run.renderPlan(event.plan);
+					else if (event.type === 'note') run.addNote(event.text);
+					else if (event.type === 'tool_start') run.toolStart(event.id, event.label, event.burn);
+					else if (event.type === 'tool_end') run.toolEnd(event.id, event.ok, event.summary);
+					else if (event.type === 'usage') {
+						run.updateUsage(event.stepId, event.usage, event.runTotals);
+						sessionLine.removeClass('auditor-agent-hidden');
+						sessionLine.setText(`Session: ${formatUsageLine(event.sessionTotals)}`);
+					}
+					else if (event.type === 'context') run.updateContext(event.usage);
+					else if (event.type === 'compaction') run.noteCompaction(event.beforeTokens, event.afterTokens, event.duplicatesRemoved, event.elided);
+					else run.finish(event);
+				},
+				requestApproval: (proposal) => run.showProposal(proposal),
+				reportApplied: (outcomes) => run.showApplied(outcomes),
+				requestCheckpoint: (info) => run.showCheckpoint(info),
+				requestErrorRecovery: (info) => run.showErrorRecovery(info),
+			};
+			await agent.runControl(item.number, buildApplyPrompt(item), host, () => this.burnModeEnabled);
+			if (!this.stopRequested) completed.push(item.number); // a stopped control isn't finished — don't offer to clear its notes
 		}
-		this.renderCompletion(items.map((i) => i.number));
+		this.updateLaunch();
+		if (completed.length > 0) this.renderCompletion(completed);
 	}
 
 	/** Offered once a run has ended: tidy up the controls it covered. Each action is separate and can be used once. */

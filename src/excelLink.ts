@@ -4,30 +4,20 @@ import type AuditorPlugin from './main';
 import { ControlStore } from './agent/controlStore';
 import {
 	CONTROL_FIELD_KEYS,
+	CONTROL_FIELD_LABELS,
 	buildControlNoteContent,
+	parseControlNoteContent,
 	emptyControlRecord,
 	type ControlFieldKey,
-	type ControlRating,
 	type ControlRecord,
 } from './controlNote';
-import type { ExcelLinkConfig } from './settings';
+import type { ExcelLinkConfig, ExcelSyncRecord } from './settings';
+import { enforceSectionSpacing, normalizeRating, sanitizeForExcel } from './excelText';
+import { canonicalFields, classify, fieldsKeyFor, hashFields, mappedFields, type SheetFields } from './excelSyncState';
 import { readWorkbookPreview, readWorkbookRows } from './controlImport';
 
 export function isExcelLinkConfigured(config: ExcelLinkConfig): boolean {
 	return config.filePath.trim() !== '' && config.sheetName.trim() !== '' && config.headerRowNumber > 0 && config.keyColumn > 0;
-}
-
-/** Turns free-text rating cells (e.g. "Non-conformant", "Conform w/ observation") into the canonical rating code. */
-export function normalizeRating(raw: string): ControlRating {
-	const v = raw.trim();
-	if (v === 'C' || v === 'C*' || v === 'NC' || v === '-') return v;
-	const lower = v.toLowerCase();
-	if (!lower) return '';
-	if (lower === 'n/a' || lower === 'na' || lower === 'not applicable') return '-';
-	if (lower.includes('non') && lower.includes('conform')) return 'NC';
-	if (lower.includes('conform') && (lower.includes('*') || lower.includes('observ') || lower.includes('minor'))) return 'C*';
-	if (lower.includes('conform')) return 'C';
-	return '';
 }
 
 /** `Cell.value()` can return a `RichText` instance (any cell already holding rich text, or one this plugin wrote); `String(richText)` would stringify to the useless "[object Object]", so its own `.text()` is used instead. */
@@ -35,24 +25,6 @@ function cellValueToString(value: string | number | boolean | Date | InstanceTyp
 	if (value === undefined || value === null) return '';
 	if (value instanceof XlsxPopulate.RichText) return value.text();
 	return String(value);
-}
-
-/**
- * XML 1.0 (what sharedStrings.xml and every worksheet XML is) forbids most ASCII control
- * characters outright (`Char ::= #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] |
- * [#x10000-#x10FFFF]`) and unpaired surrogates. Written text here ultimately comes from drafted
- * conclusions and whatever the source evidence/PDF extraction produced, which can silently carry a
- * stray NUL, form feed, or similar byte without it being visible anywhere in the UI — a single one
- * is enough for Excel to refuse the file outright ("we found a problem with some content") and
- * discard whole sheets while "recovering" it. Every string actually written to a cell is sanitized
- * through this first, rather than trusting the source was already clean.
- */
-// eslint-disable-next-line no-control-regex -- stripping these control characters is the entire point
-const ILLEGAL_XML_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]/g;
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g;
-
-function sanitizeForExcel(text: string): string {
-	return text.replace(ILLEGAL_XML_CHARS, '').replace(LONE_SURROGATE, (m) => m.slice(0, -1));
 }
 
 function excelFile(plugin: AuditorPlugin, config: ExcelLinkConfig): TFile {
@@ -64,64 +36,6 @@ function excelFile(plugin: AuditorPlugin, config: ExcelLinkConfig): TFile {
 function lastUsedRow(sheet: Sheet): number {
 	const used = sheet.usedRange();
 	return used ? used.endCell().rowNumber() : 0;
-}
-
-/**
- * Conclusion text follows the structure the writing rules dictate — "Findings:", then
- * "Observations/Recommendations:" (or just "Observations:"/"Recommendations:"), then "Evidence:" —
- * but the model doesn't always keep the title on its own line (e.g. "Findings: No policies were
- * found…"), so this matches the title as a PREFIX of the line, case-insensitively, leaving whatever
- * follows it on that same line untouched.
- */
-const SECTION_TITLE_PATTERN = /^(Findings?|Observations?\s*\/\s*Recommendations?|Observations?|Recommendations?|Evidence)\s*:/i;
-const FINDINGS_TITLE_PATTERN = /^Findings?\s*:/i;
-
-interface SectionTitleMatch {
-	/** The matched title text (including leading whitespace and the colon) — the part made bold. */
-	prefix: string;
-	isFindings: boolean;
-}
-
-function matchSectionTitle(line: string): SectionTitleMatch | null {
-	const leadingWs = /^\s*/.exec(line)?.[0] ?? '';
-	const rest = line.slice(leadingWs.length);
-	const m = SECTION_TITLE_PATTERN.exec(rest);
-	if (!m) return null;
-	return { prefix: leadingWs + m[0], isFindings: FINDINGS_TITLE_PATTERN.test(rest) };
-}
-
-/**
- * Rewrites conclusion text so every recognized section title (FR: "make each of the section titles
- * bold… and enforce that they have an empty line above all of them except for finding") gets
- * exactly one blank line directly above it — collapsing any existing run of blank lines down to
- * one, or inserting one if there isn't any — while "Findings"/"Finding" is left exactly where it
- * is, never gaining a forced blank line above it (it's the section that opens the conclusion).
- * Returns the rewritten text plus the character ranges (into that text) that should be bolded.
- */
-function enforceSectionSpacing(text: string): { finalText: string; boldRanges: [number, number][] } {
-	const lines = text.replace(/\r\n/g, '\n').split('\n');
-	const outLines: string[] = [];
-	const boldByLine = new Map<number, number>(); // output line index -> bold prefix length
-
-	for (const line of lines) {
-		const title = matchSectionTitle(line);
-		if (title && !title.isFindings) {
-			while (outLines.length > 0 && outLines[outLines.length - 1]?.trim() === '') outLines.pop();
-			if (outLines.length > 0) outLines.push('');
-		}
-		if (title) boldByLine.set(outLines.length, title.prefix.length);
-		outLines.push(line);
-	}
-
-	const finalText = outLines.join('\n');
-	const boldRanges: [number, number][] = [];
-	let offset = 0;
-	for (let i = 0; i < outLines.length; i++) {
-		const boldLength = boldByLine.get(i);
-		if (boldLength !== undefined) boldRanges.push([offset, offset + boldLength]);
-		offset += (outLines[i]?.length ?? 0) + 1;
-	}
-	return { finalText, boldRanges };
 }
 
 /** Style keys carried from the cell's existing (pre-rich-text) formatting into every rich-text run — without this, a run with no style of its own renders in Excel's default font/size rather than whatever font/size/color the template's cell actually had, since run-level formatting (not the cell's) governs how rich text displays. */
@@ -158,21 +72,33 @@ function buildConclusionCellValue(text: string, baseFontStyle: Record<string, un
 	return richText;
 }
 
+/** The stored common ancestor for a control, if one exists AND was made under the current field mapping. */
+function validRecord(plugin: AuditorPlugin, number: string): ExcelSyncRecord | undefined {
+	const rec = plugin.settings.excelSyncRecords[number];
+	return rec && rec.fieldsKey === fieldsKeyFor(plugin.settings.excelLink) ? rec : undefined;
+}
+
 export interface SyncToExcelResult {
-	/** Control numbers found in the sheet and written to. */
+	/** Control numbers whose sheet cells were actually written. */
 	updated: number;
+	/** Already identical on both sides — nothing written. */
+	unchanged: number;
 	/** Control numbers that exist in the vault but have no matching row in the sheet — never appended, per the Excel link's "lookup only" contract. */
 	notInSheet: number;
+	/** Controls NOT written because doing so would overwrite someone else's newer sheet edit — import first. */
+	skipped: { number: string; reason: string }[];
 }
 
 /**
- * Writes every mapped field of every vault control into the linked sheet, matched to a row purely
- * by control-number lookup against `keyColumn` — never inserting, reordering, or restyling rows.
- * Only the specific cells named in `config.mapping` ever have `.value()` called on them, so every
- * other cell's formatting, formulas, and content are left completely untouched. Columns are
- * addressed purely by their persisted column NUMBER (see `ExcelLinkConfig`) — never by re-reading
- * header text, which can't be trusted to match byte-for-byte (e.g. a wrapped header cell carries an
- * embedded line break that will never again match whatever was captured at configuration time).
+ * Writes the mapped fields of vault controls into the linked sheet, matched to a row purely by
+ * control-number lookup against `keyColumn` — never inserting, reordering, or restyling rows. Only
+ * the specific cells named in `config.mapping` ever have `.value()` called on them. Columns are
+ * addressed purely by their persisted column NUMBER (see `ExcelLinkConfig`).
+ *
+ * Safe by construction: a control's cells are overwritten only when the sheet still holds what the
+ * last sync left there (or was empty). If anyone changed them since, the control is SKIPPED and
+ * reported — their edit is never silently destroyed. Each control actually written gets a fresh sync
+ * record (date + content hash), the baseline the next import compares against.
  */
 export async function syncToExcel(plugin: AuditorPlugin): Promise<SyncToExcelResult> {
 	const config = plugin.settings.excelLink;
@@ -184,12 +110,8 @@ export async function syncToExcel(plugin: AuditorPlugin): Promise<SyncToExcelRes
 	const sheet = workbook.sheet(config.sheetName);
 	if (!sheet) throw new Error(`Sheet "${config.sheetName}" was not found in "${config.filePath}".`);
 
-	const mappedCols: { field: ControlFieldKey; col: number }[] = [];
-	for (const field of CONTROL_FIELD_KEYS) {
-		const col = config.mapping[field];
-		if (col) mappedCols.push({ field, col });
-	}
-
+	const fields = mappedFields(config);
+	const fieldsKey = fieldsKeyFor(config);
 	const endRow = lastUsedRow(sheet);
 	const rowByNumber = new Map<string, number>();
 	for (let r = config.headerRowNumber + 1; r <= endRow; r++) {
@@ -198,137 +120,225 @@ export async function syncToExcel(plugin: AuditorPlugin): Promise<SyncToExcelRes
 	}
 
 	const entries = await new ControlStore(plugin).listAll();
-	let updated = 0;
-	let notInSheet = 0;
+	const result: SyncToExcelResult = { updated: 0, unchanged: 0, notInSheet: 0, skipped: [] };
+	const now = new Date().toISOString();
+	let wrote = false;
 	for (const entry of entries) {
 		const record = entry.record;
-		const rowNumber = rowByNumber.get(record.number.trim());
-		if (!rowNumber) { notInSheet++; continue; }
-		for (const { field, col } of mappedCols) {
-			const cell = sheet.cell(rowNumber, col);
-			const value = field === 'todConclusion' || field === 'toeConclusion'
-				? buildConclusionCellValue(record[field], readCellFontStyle(cell))
-				: sanitizeForExcel(record[field]);
-			cell.value(value);
+		const number = record.number.trim();
+		const rowNumber = rowByNumber.get(number);
+		if (!rowNumber) { result.notInSheet++; continue; }
+
+		const localCanon = canonicalFields(fields, record as unknown as Record<string, unknown>);
+		const sheetRaw: SheetFields = {};
+		for (const f of fields) sheetRaw[f] = cellValueToString(sheet.cell(rowNumber, config.mapping[f]!).value());
+		const sheetCanon = canonicalFields(fields, sheetRaw);
+		const localHash = await hashFields(fields, localCanon);
+		const sheetHash = await hashFields(fields, sheetCanon);
+		const rec = validRecord(plugin, number);
+
+		if (localHash === sheetHash) {
+			// Already identical — just make sure the baseline reflects it.
+			if (rec?.hash !== localHash) plugin.settings.excelSyncRecords[number] = { hash: localHash, syncedAt: now, via: 'export', fieldsKey };
+			result.unchanged++;
+			continue;
 		}
-		updated++;
+		const sheetIsEmpty = fields.every((f) => sheetCanon[f] === '');
+		const safeToOverwrite = rec ? sheetHash === rec.hash || sheetHash === rec.ackSheetHash : sheetIsEmpty;
+		if (!safeToOverwrite) {
+			result.skipped.push({
+				number,
+				reason: !rec
+					? 'The sheet already has different content and this control was never synced — import first.'
+					: localHash === rec.hash
+						? 'The spreadsheet was changed since the last sync — import first.'
+						: 'Changed in both the note and the spreadsheet since the last sync — import and resolve first.',
+			});
+			continue;
+		}
+
+		for (const f of fields) {
+			const cell = sheet.cell(rowNumber, config.mapping[f]!);
+			const raw = String((record as unknown as Record<string, unknown>)[f] ?? '');
+			cell.value(f === 'todConclusion' || f === 'toeConclusion' ? buildConclusionCellValue(raw, readCellFontStyle(cell)) : sanitizeForExcel(raw));
+		}
+		plugin.settings.excelSyncRecords[number] = { hash: localHash, syncedAt: now, via: 'export', fieldsKey };
+		result.updated++;
+		wrote = true;
 	}
 
-	if (updated > 0) {
+	if (wrote) {
 		const out = await workbook.outputAsync({ type: 'arraybuffer' }) as ArrayBuffer;
 		await plugin.app.vault.modifyBinary(file, out);
 	}
-	return { updated, notInSheet };
+	await plugin.saveSettings();
+	return result;
+}
+
+export type ConflictDecision = 'mine' | 'theirs';
+
+interface PlannedRow {
+	number: string;
+	existing: { file: TFile; record: ControlRecord } | undefined;
+	/** Raw values read from the sheet row, for the mapped fields. */
+	sheet: SheetFields;
+	sheetHash: string;
+	/** Hash of the note as planned — re-checked at apply time so an edit made while the dialog was open is never overwritten. */
+	localHash: string | null;
+}
+
+export interface SyncConflict extends PlannedRow {
+	reason: string;
+	localModified: number | null;
+	lastSyncedAt: string | undefined;
+	diffs: { field: ControlFieldKey; label: string; mine: string; theirs: string }[];
+}
+
+export interface SyncPlan {
+	/** Provably safe: the note is untouched since the last sync (or doesn't exist) and the sheet changed. */
+	imports: (PlannedRow & { why: string })[];
+	conflicts: SyncConflict[];
+	/** Only the note changed — nothing to import; an export will push it. */
+	keptMine: string[];
+	unchanged: number;
+	/** Both sides already hold identical content — only their baseline is refreshed. */
+	converged: PlannedRow[];
+	sheetFileModified: number;
+}
+
+async function readSheetRows(plugin: AuditorPlugin): Promise<{ rows: string[][]; colIndex: (n: number) => number; keyIndex: number; gateIndex: number | undefined; file: TFile }> {
+	const config = plugin.settings.excelLink;
+	if (!isExcelLinkConfigured(config)) throw new Error('No Excel link is configured yet.');
+	const file = excelFile(plugin, config);
+	// The header ROW is pinned to what was confirmed at configuration time rather than re-detected —
+	// otherwise a sync could silently land on a different row than the one the user actually mapped.
+	const rows = await readWorkbookRows(plugin.app.vault, file, config.sheetName, config.headerRowNumber);
+	const preview = await readWorkbookPreview(plugin.app.vault, file, config.sheetName, config.headerRowNumber);
+	// `rows[r][i]` is absolute column `preview.startColumn + i` — a defined Excel Table can anchor anywhere.
+	const colIndex = (columnNumber: number): number => columnNumber - preview.startColumn;
+	return { rows, colIndex, keyIndex: colIndex(config.keyColumn), gateIndex: config.gateColumn ? colIndex(config.gateColumn) : undefined, file };
+}
+
+/**
+ * Decides, per control, what an import may do — WITHOUT writing anything. Uses the stored sync
+ * records (see `excelSyncState.ts`): a control is only auto-imported when its note is provably
+ * unchanged since the last sync; anything edited on both sides, or never synced and different, is
+ * returned as a conflict for the user to settle.
+ */
+export async function planSyncFromExcel(plugin: AuditorPlugin): Promise<SyncPlan> {
+	const config = plugin.settings.excelLink;
+	const { rows, colIndex, keyIndex, gateIndex, file } = await readSheetRows(plugin);
+	const fields = mappedFields(config);
+	const byNumber = new Map((await new ControlStore(plugin).listAll()).map((e) => [e.record.number.trim(), e]));
+
+	const plan: SyncPlan = { imports: [], conflicts: [], keptMine: [], unchanged: 0, converged: [], sheetFileModified: file.stat.mtime };
+	for (const row of rows) {
+		const number = (row[keyIndex] ?? '').trim();
+		if (!number) continue;
+		if (gateIndex !== undefined && !(row[gateIndex] ?? '').trim()) continue;
+
+		const sheet: SheetFields = {};
+		for (const f of fields) sheet[f] = row[colIndex(config.mapping[f]!)] ?? '';
+		const existing = byNumber.get(number);
+		const sheetCanon = canonicalFields(fields, sheet);
+		const localCanon = existing ? canonicalFields(fields, existing.record as unknown as Record<string, unknown>) : null;
+		const sheetHash = await hashFields(fields, sheetCanon);
+		const localHash = localCanon ? await hashFields(fields, localCanon) : null;
+		const planned: PlannedRow = { number, existing, sheet, sheetHash, localHash };
+		const rec = validRecord(plugin, number);
+
+		const verdict = classify(localHash, sheetHash, rec);
+		if (verdict.kind === 'unchanged') plan.unchanged++;
+		else if (verdict.kind === 'keep-mine') plan.keptMine.push(number);
+		else if (verdict.kind === 'converged') plan.converged.push(planned);
+		else if (verdict.kind === 'import') plan.imports.push({ ...planned, why: verdict.why });
+		else {
+			const diffs = fields
+				.filter((f) => (localCanon?.[f] ?? '') !== sheetCanon[f])
+				.map((f) => ({ field: f, label: CONTROL_FIELD_LABELS[f], mine: localCanon?.[f] ?? '', theirs: sheetCanon[f] ?? '' }));
+			plan.conflicts.push({ ...planned, reason: verdict.why, localModified: existing?.file.stat.mtime ?? null, lastSyncedAt: rec?.syncedAt, diffs });
+		}
+	}
+	return plan;
 }
 
 export interface SyncFromExcelResult {
 	updated: number;
 	created: number;
 	failed: { number: string; error: string }[];
-}
-
-export interface SyncFromExcelPreview {
-	/** Control numbers that already have a note — syncing will OVERWRITE their mapped fields. */
-	toOverwrite: string[];
-	/** Control numbers with no existing note — syncing will create them fresh. */
-	toCreate: number;
+	keptMine: number;
+	/** Conflicts left undecided — neither side was touched. */
+	skippedConflicts: number;
 }
 
 /**
- * Looks at what `syncFromExcel` would do, without writing anything — specifically how many existing
- * control notes would be overwritten — so the caller can confirm with the user before an
- * irreversible bulk overwrite happens.
+ * Applies a `SyncPlan`: auto-imports the safe rows, applies the user's per-control decision for each
+ * conflict ("theirs" overwrites the note; "mine" leaves it and remembers that exact sheet version
+ * was seen), refreshes baselines, and leaves anything undecided completely untouched. Fields NOT in
+ * `config.mapping` (comments, audit guidance…) are never touched on an existing note.
  */
-export async function previewSyncFromExcel(plugin: AuditorPlugin): Promise<SyncFromExcelPreview> {
+export async function applySyncFromExcel(plugin: AuditorPlugin, plan: SyncPlan, decisions: Map<string, ConflictDecision>): Promise<SyncFromExcelResult> {
 	const config = plugin.settings.excelLink;
-	if (!isExcelLinkConfigured(config)) throw new Error('No Excel link is configured yet.');
-
-	const file = excelFile(plugin, config);
-	const rows = await readWorkbookRows(plugin.app.vault, file, config.sheetName, config.headerRowNumber);
-	const preview = await readWorkbookPreview(plugin.app.vault, file, config.sheetName, config.headerRowNumber);
-	const keyIndex = config.keyColumn - preview.startColumn;
-	const gateIndex = config.gateColumn ? config.gateColumn - preview.startColumn : undefined;
-
-	const byNumber = new Map((await new ControlStore(plugin).listAll()).map((e) => [e.record.number.trim(), e]));
-
-	const toOverwrite: string[] = [];
-	let toCreate = 0;
-	for (const row of rows) {
-		const number = (row[keyIndex] ?? '').trim();
-		if (!number) continue;
-		if (gateIndex !== undefined && !(row[gateIndex] ?? '').trim()) continue;
-		if (byNumber.has(number)) toOverwrite.push(number);
-		else toCreate++;
-	}
-	return { toOverwrite, toCreate };
-}
-
-/**
- * Reads every mapped field from the linked sheet (via the same exceljs-based reader the one-shot
- * import wizard used to use) and merges it into the matching vault control note, looked up by
- * `keyColumn`'s value — a control note not already in the vault is created instead. Unlike a
- * one-shot import, fields NOT included in `config.mapping` are left exactly as they are on the
- * existing note (e.g. comments, audit guidance) rather than being blanked out. Columns are
- * addressed by their persisted column NUMBER — see `syncToExcel`'s doc comment for why.
- */
-export async function syncFromExcel(plugin: AuditorPlugin): Promise<SyncFromExcelResult> {
-	const config = plugin.settings.excelLink;
-	if (!isExcelLinkConfigured(config)) throw new Error('No Excel link is configured yet.');
-
-	const file = excelFile(plugin, config);
-	// The header ROW is pinned to what was confirmed at configuration time (`config.headerRowNumber`)
-	// rather than re-detected here — otherwise a sync could silently land on a different row than the
-	// one the user actually mapped, if the auto-detection heuristic is ever ambiguous for this sheet
-	// (e.g. a banner/title row above the real header).
-	const rows = await readWorkbookRows(plugin.app.vault, file, config.sheetName, config.headerRowNumber);
-	const preview = await readWorkbookPreview(plugin.app.vault, file, config.sheetName, config.headerRowNumber);
-	// `rows[r][i]` corresponds to absolute column `preview.startColumn + i` — a defined Excel Table
-	// can anchor anywhere on the sheet, so the row arrays are not always aligned to column 1.
-	const colIndex = (columnNumber: number): number => columnNumber - preview.startColumn;
-
-	const keyIndex = colIndex(config.keyColumn);
-	const gateIndex = config.gateColumn ? colIndex(config.gateColumn) : undefined;
-
-	const controlStore = new ControlStore(plugin);
-	const byNumber = new Map((await controlStore.listAll()).map((e) => [e.record.number.trim(), e]));
-
-	let updated = 0;
-	let created = 0;
-	const failed: SyncFromExcelResult['failed'] = [];
+	const fields = mappedFields(config);
+	const fieldsKey = fieldsKeyFor(config);
+	const now = new Date().toISOString();
+	const result: SyncFromExcelResult = { updated: 0, created: 0, failed: [], keptMine: 0, skippedConflicts: 0 };
 	const touched: TFile[] = [];
 
-	for (const row of rows) {
-		const number = (row[keyIndex] ?? '').trim();
-		if (!number) continue;
-		if (gateIndex !== undefined && !(row[gateIndex] ?? '').trim()) continue;
+	const writeFromSheet = async (row: PlannedRow, via: ExcelSyncRecord['via']): Promise<void> => {
 		try {
-			const existing = byNumber.get(number);
-			const base: ControlRecord = existing ? { ...existing.record, comments: [...existing.record.comments] } : emptyControlRecord(number);
-			for (const field of CONTROL_FIELD_KEYS) {
-				const col = config.mapping[field];
-				if (!col) continue;
-				const raw = row[colIndex(col)] ?? '';
+			let base: ControlRecord;
+			if (row.existing) {
+				// Re-verify right before writing: the note may have been edited while the dialog was open.
+				const fresh = parseControlNoteContent(await plugin.app.vault.read(row.existing.file), row.existing.file.basename);
+				const freshHash = await hashFields(fields, canonicalFields(fields, fresh as unknown as Record<string, unknown>));
+				if (freshHash !== row.localHash) throw new Error('The note changed while syncing — run the sync again.');
+				base = { ...fresh, comments: [...fresh.comments] };
+			} else {
+				base = emptyControlRecord(row.number);
+			}
+			for (const field of fields) {
+				const raw = row.sheet[field] ?? '';
 				if (field === 'todRating' || field === 'toeRating') base[field] = normalizeRating(raw);
 				else (base as unknown as Record<string, string>)[field] = raw;
 			}
-			if (existing) {
-				await plugin.app.vault.modify(existing.file, buildControlNoteContent(base));
-				touched.push(existing.file);
-				updated++;
+			if (row.existing) {
+				await plugin.app.vault.modify(row.existing.file, buildControlNoteContent(base));
+				touched.push(row.existing.file);
+				result.updated++;
 			} else {
-				const path = plugin.controlNotePath(base);
-				const created_ = await plugin.app.vault.create(path, buildControlNoteContent(base));
-				touched.push(created_);
-				created++;
+				touched.push(await plugin.app.vault.create(plugin.controlNotePath(base), buildControlNoteContent(base)));
+				result.created++;
 			}
+			plugin.settings.excelSyncRecords[row.number] = { hash: row.sheetHash, syncedAt: now, via, fieldsKey };
 		} catch (e) {
-			failed.push({ number, error: String(e) });
+			result.failed.push({ number: row.number, error: e instanceof Error ? e.message : String(e) });
+		}
+	};
+
+	for (const row of plan.imports) await writeFromSheet(row, 'import');
+	for (const row of plan.converged) plugin.settings.excelSyncRecords[row.number] = { hash: row.sheetHash, syncedAt: now, via: 'import', fieldsKey };
+	for (const c of plan.conflicts) {
+		const decision = decisions.get(c.number);
+		if (decision === 'theirs') {
+			await writeFromSheet(c, 'resolved');
+		} else if (decision === 'mine') {
+			const rec = validRecord(plugin, c.number);
+			// With history, the baseline stays and only this sheet version is acknowledged; without any, the sheet version becomes the baseline so the note reads as "changed since" (mine newer).
+			plugin.settings.excelSyncRecords[c.number] = rec
+				? { ...rec, ackSheetHash: c.sheetHash }
+				: { hash: c.sheetHash, syncedAt: now, via: 'resolved', fieldsKey, ackSheetHash: c.sheetHash };
+			result.keptMine++;
+		} else {
+			result.skippedConflicts++;
 		}
 	}
 
+	await plugin.saveSettings();
 	if (touched.length > 0) {
 		void plugin.spotIndexFiles('writtenControls', touched);
 		plugin.refreshControlsViews();
 	}
-	return { updated, created, failed };
+	result.keptMine += plan.keptMine.length;
+	return result;
 }

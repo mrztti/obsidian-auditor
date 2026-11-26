@@ -3414,3 +3414,52 @@ column comfortably — see the NARROW_BREAKPOINT constant there. */
 	flex-wrap: wrap;
 	gap: 8px;
 }
+
+/* Controls view: list mode */
+.auditor-controls-view-toggle { display: flex; }
+.auditor-controls-view-toggle button.is-active { background: var(--background-modifier-hover); color: var(--text-accent); }
+
+.auditor-controls-list { display: flex; flex-direction: column; }
+.auditor-controls-list-bar {
+	position: sticky;
+	top: -16px;
+	z-index: 2;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	padding: 8px 4px;
+	background: var(--background-primary);
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+.auditor-controls-list-count { font-weight: 600; min-width: 80px; }
+.auditor-controls-list-hint { margin-left: auto; }
+.auditor-controls-list-row {
+	display: grid;
+	grid-template-columns: 24px 90px minmax(140px, 1fr) 90px 150px 150px 70px 50px;
+	align-items: center;
+	gap: 10px;
+	padding: 6px 8px;
+	border-bottom: 1px solid var(--background-modifier-border);
+	cursor: pointer;
+	user-select: none;
+}
+.auditor-controls-list-row:not(.auditor-controls-list-head):hover { background: var(--background-modifier-hover); }
+.auditor-controls-list-row.is-selected { background: var(--background-modifier-active-hover); }
+.auditor-controls-list-head { cursor: default; font-weight: 600; color: var(--text-muted); }
+.auditor-controls-list-number { font-weight: 600; }
+.auditor-controls-list-topic { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auditor-controls-list-stage, .auditor-controls-list-queued { display: flex; gap: 4px; }
+
+/* Excel sync conflict dialog */
+.auditor-excel-conflict-list { max-height: 60vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; margin: 8px 0; }
+.auditor-excel-conflict { border: 1px solid var(--background-modifier-border); border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+.auditor-excel-conflict-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.auditor-excel-conflict-number { font-weight: 600; }
+.auditor-excel-conflict-choice { display: flex; gap: 6px; }
+.auditor-excel-conflict-reason { color: var(--text-warning); font-size: var(--font-ui-small); }
+.auditor-excel-conflict-field { font-weight: 600; font-size: var(--font-ui-small); }
+.auditor-excel-conflict-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.auditor-excel-conflict-col { background: var(--background-secondary); border-radius: 4px; padding: 6px; min-width: 0; }
+.auditor-excel-conflict-colhead { font-size: var(--font-ui-smaller); color: var(--text-muted); margin-bottom: 2px; }
+.auditor-excel-conflict-sample { white-space: pre-wrap; word-break: break-word; font-size: var(--font-ui-small); }

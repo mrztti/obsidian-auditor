@@ -35,7 +35,7 @@ const STEP_ICONS: Record<PlanStepStatus, string> = {
 };
 
 /** A small "Burn Mode" fire-outline badge — pink→orange gradient, via a CSS mask rather than `setIcon` so the gradient shows through the icon's own outline shape instead of a flat currentColor fill. */
-function createBurnIcon(container: HTMLElement, label = 'Burn Mode'): HTMLElement {
+export function createBurnIcon(container: HTMLElement, label = 'Burn Mode'): HTMLElement {
 	const icon = container.createSpan({ cls: 'auditor-burn-icon' });
 	icon.setAttr('aria-label', label);
 	return icon;
@@ -397,7 +397,7 @@ export class ChatPanel {
 		this.emptyEl = this.messagesEl.createDiv('auditor-chat-empty');
 		this.emptyEl.createEl('h4', { text: 'Start an audit task' });
 		this.emptyEl.createEl('p', {
-			text: 'Find controls, read standards, evidence, meeting notes and session plans, and draft edits. The plan updates as work proceeds, and nothing is saved until you approve it.',
+			text: 'Find controls, read standards, evidence, meeting notes, and draft edits. The plan updates as work proceeds, and nothing is saved until you approve it.',
 			cls: 'auditor-field-description',
 		});
 		const chips = this.emptyEl.createDiv('auditor-chat-suggestions');

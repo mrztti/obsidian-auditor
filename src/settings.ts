@@ -59,6 +59,23 @@ export interface ExcelLinkConfig {
 	mapping: Partial<Record<ControlFieldKey, number>>;
 }
 
+/**
+ * The common ancestor of one control between the vault note and the linked sheet: written whenever
+ * a sync leaves both sides holding the same content — see `excelSyncState.ts` for how it is used.
+ */
+export interface ExcelSyncRecord {
+	/** SHA-256 of the canonical mapped-field content both sides held at `syncedAt`. */
+	hash: string;
+	/** ISO timestamp of that sync. */
+	syncedAt: string;
+	/** Which way it went: pushed to the sheet, pulled from the sheet, or settled by the user in the conflict dialog. */
+	via: 'export' | 'import' | 'resolved';
+	/** Mapped fields (comma-joined) this hash covers — a record made under a different mapping is ignored. */
+	fieldsKey: string;
+	/** Sheet-content hash the user answered "keep mine" against, so that exact sheet version isn't asked about again. */
+	ackSheetHash?: string;
+}
+
 export const EMPTY_EXCEL_LINK: ExcelLinkConfig = {
 	filePath: '',
 	sheetName: '',
@@ -184,6 +201,8 @@ export interface AuditorSettings {
 	baseModelMaxContextTokens: number;
 	/** Compaction is triggered once context use crosses this percentage of the usable input budget (FR-6.1/FR-6.4). */
 	compactionThresholdPercent: number;
+	/** Absolute prompt size (tokens) above which older tool results are elided, regardless of the model's window — 0 disables. The percentage trigger alone (80% of a 1M window) effectively never fires, so a long run re-sent every earlier evidence dump on every model call. */
+	softContextLimitTokens: number;
 	/** Tokens reserved for the model's own output, subtracted from the context window before calculating the usable input budget. */
 	reservedOutputTokens: number;
 	/** Tokens reserved for the system prompt and tool declarations, subtracted from the context window before calculating the usable input budget. */
@@ -213,6 +232,8 @@ export interface AuditorSettings {
 
 	/** The single configured bidirectional Excel link — see `ExcelLinkConfig`. */
 	excelLink: ExcelLinkConfig;
+	/** Per control number: the last state both the note and the sheet agreed on. */
+	excelSyncRecords: Record<string, ExcelSyncRecord>;
 }
 
 const DEFAULT_WRITING_RULES = `RULE 1
@@ -327,6 +348,7 @@ export const DEFAULT_SETTINGS: AuditorSettings = {
 	// Gemini 3.6 Flash's documented context window is ~1M tokens; conservative defaults leave headroom.
 	baseModelMaxContextTokens: 1_000_000,
 	compactionThresholdPercent: 80,
+	softContextLimitTokens: 40_000,
 	reservedOutputTokens: 8_000,
 	reservedSystemToolTokens: 4_000,
 	persistentMemoryMaxItems: 200,
@@ -342,6 +364,7 @@ export const DEFAULT_SETTINGS: AuditorSettings = {
 	// Gemini RPM limits; raise it in settings if your quota allows faster throughput.
 	rapidFireMaxRequestsPerSecond: 0.5,
 	excelLink: { ...EMPTY_EXCEL_LINK },
+	excelSyncRecords: {},
 };
 
 export class AuditorSettingTab extends PluginSettingTab {
@@ -838,6 +861,7 @@ export class AuditorSettingTab extends PluginSettingTab {
 	private renderContextSettings(containerEl: HTMLElement): void {
 		this.renderIntField(containerEl, 'Base model max context tokens', 'baseModelMaxContextTokens', 1000);
 		this.renderIntField(containerEl, 'Compaction threshold (%)', 'compactionThresholdPercent', 1, 1, 100);
+		this.renderIntField(containerEl, 'Elide old tool results above (tokens, 0 = off)', 'softContextLimitTokens', 1000);
 		this.renderIntField(containerEl, 'Reserved output tokens', 'reservedOutputTokens', 100);
 		this.renderIntField(containerEl, 'Reserved system/tool tokens', 'reservedSystemToolTokens', 100);
 		this.renderIntField(containerEl, 'Persistent memory max items', 'persistentMemoryMaxItems', 1);
@@ -873,7 +897,7 @@ export class AuditorSettingTab extends PluginSettingTab {
 	private renderIntField(
 		containerEl: HTMLElement,
 		name: string,
-		key: 'baseModelMaxContextTokens' | 'compactionThresholdPercent' | 'reservedOutputTokens' | 'reservedSystemToolTokens' | 'persistentMemoryMaxItems' | 'evidenceCacheMaxEntries',
+		key: 'baseModelMaxContextTokens' | 'compactionThresholdPercent' | 'softContextLimitTokens' | 'reservedOutputTokens' | 'reservedSystemToolTokens' | 'persistentMemoryMaxItems' | 'evidenceCacheMaxEntries',
 		step: number,
 		min = 0,
 		max = Number.MAX_SAFE_INTEGER,

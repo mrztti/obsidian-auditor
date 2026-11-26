@@ -20,7 +20,7 @@ export const prepareControlConclusionTool: AgentTool = {
 	declaration: {
 		name: 'prepare_control_conclusion',
 		description:
-			'Draft a control\'s Stage 1 and/or Stage 2 conclusion. This is the ONLY way to draft a conclusion — use it instead of writing the conclusion text yourself in a tool call or reply. Pass a compact synthesis of what you already found (cachedEvidenceContext), not full documents — you should have already gathered the evidence with search_documents/read_document/get_session_plan before calling this. Returns a draft per stage with its own assumptions and unresolvedIssues kept separate from the conclusion text — a gap is never silently folded into "looks fine". The draft is NOT saved and does not pass QA by itself: call qa_review_conclusions_batch (or qa_review_conclusion) on the result next, then propose_control_changes. To revise after a rejection, call this again with priorConclusion and requestedChanges set from the reviewer\'s comment — only for the rejected stage(s), not the whole control.',
+			'Draft a control\'s Stage 1 and/or Stage 2 conclusion. This is the ONLY way to draft a conclusion — use it instead of writing the conclusion text yourself in a tool call or reply. Pass a compact synthesis of what you already found (cachedEvidenceContext), not full documents — you should have already gathered the evidence with search_documents/read_document before calling this. Returns a draft per stage with its own assumptions and unresolvedIssues kept separate from the conclusion text — a gap is never silently folded into "looks fine". The draft is NOT saved and does not pass QA by itself: call qa_review_conclusions_batch (or qa_review_conclusion) on the result next, then propose_control_changes. To revise after a rejection, call this again with priorConclusion and requestedChanges set from the reviewer\'s comment — only for the rejected stage(s), not the whole control.',
 		parameters: {
 			type: Type.OBJECT,
 			properties: {
@@ -28,7 +28,7 @@ export const prepareControlConclusionTool: AgentTool = {
 				stages: { type: Type.ARRAY, items: { type: Type.STRING, enum: VALID_STAGES }, description: 'Which stage(s) to draft in this one call — both at once if you have evidence for both.' },
 				controlText: { type: Type.STRING, description: 'The control/requirement text, as read from get_controls.' },
 				evidenceReferences: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'File paths / document names actually backing this draft — every one must be something you retrieved, never invented. Echoed back on the result for traceability.' },
-				cachedEvidenceContext: { type: Type.STRING, description: 'Your own compact synthesis of the relevant evidence/interview findings/session-plan captures — references and key facts, not full document dumps.' },
+				cachedEvidenceContext: { type: Type.STRING, description: 'Your own compact synthesis of the relevant evidence/interview findings — references and key facts, not full document dumps.' },
 				priorConclusion: { type: Type.STRING, description: 'The existing conclusion text, when revising one that already exists (e.g. after a rejection, or extending prior work). Empty for a first draft.' },
 				requestedChanges: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Specific changes to make, e.g. a reviewer\'s rejection comment. Only set when revising.' },
 				writingStyleProfileId: { type: Type.STRING, description: 'The configured writing-style profile id this draft is intended to pass QA under (informational — QA itself always uses whatever is currently configured in settings).' },
@@ -50,7 +50,7 @@ export const prepareControlConclusionTool: AgentTool = {
 		if (!ctx.hasCurrentEvidence()) {
 			return {
 				ok: false,
-				output: { error: 'This run has not looked at any current evidence yet — call search_documents/read_document (against "evidence" and/or "interviewEvidence") or get_session_plan before drafting.' },
+				output: { error: 'This run has not looked at any current evidence yet — call search_documents/read_document (against "evidence" and/or "interviewEvidence") before drafting.' },
 				summary: 'Blocked: no current evidence gathered',
 			};
 		}
@@ -60,9 +60,8 @@ export const prepareControlConclusionTool: AgentTool = {
 		const priorConclusion = str(args.priorConclusion);
 		const cachedEvidenceContext = str(args.cachedEvidenceContext);
 
-		const writingRules = stages.includes('stage2') && !stages.includes('stage1')
-			? ctx.plugin.settings.defaultStage2WritingRules
-			: ctx.plugin.settings.defaultWritingRules;
+		// Always send the explicit rules for EVERY stage being drafted (see `writingRulesBlock`).
+		const writingRules = { stage1: ctx.plugin.settings.defaultWritingRules, stage2: ctx.plugin.settings.defaultStage2WritingRules };
 		const guidance = (await ctx.controls.load([controlId])).found[0]?.record.auditGuidance ?? '';
 
 		const model = ctx.isBurnActive() ? ctx.plugin.settings.boostedModel.trim() || undefined : undefined;
@@ -78,6 +77,7 @@ export const prepareControlConclusionTool: AgentTool = {
 		));
 		ctx.recordUsage(result.usage);
 		ctx.markCurrentEvidence();
+		for (const s of result.stages) ctx.markDraft(controlId, s.stage);
 
 		const stagesOut = result.stages.map((s) => ({
 			controlId,

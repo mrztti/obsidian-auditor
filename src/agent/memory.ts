@@ -5,7 +5,7 @@ let counter = 0;
 const newId = (): string => `mem-${Date.now().toString(36)}-${(counter++).toString(36)}`;
 
 /** Categories the agent itself may write via `remember_fact` — never `acceptedConclusion`/`acceptedDecision` (those are stamped only by the plugin, right after the user's own approval) or `writingStyleProfileRef` (that's a pointer the plugin keeps in sync with settings, not something to re-derive). */
-export const AGENT_WRITABLE_CATEGORIES: MemoryCategory[] = ['engagementConfig', 'controlFrameworkMetadata', 'stableDocumentFact', 'thematicEvidenceMap', 'topicDocumentMap'];
+export const AGENT_WRITABLE_CATEGORIES: MemoryCategory[] = ['engagementConfig', 'controlFrameworkMetadata', 'stableDocumentFact', 'thematicEvidenceMap'];
 
 /**
  * Durable, structured memory the agent can carry across chat sessions (FR-6.3) — backed in memory by
@@ -43,6 +43,28 @@ export class AgentMemoryStore {
 			if (needle && !m.content.toLowerCase().includes(needle) && !m.provenance.toLowerCase().includes(needle)) return false;
 			return true;
 		});
+	}
+
+	/**
+	 * Relevance-ranked retrieval (RAG over memory): live items in scope — optionally limited to one
+	 * category — ordered by semantic similarity to `query`, best first. `limit` is whatever the caller
+	 * asks for; when omitted every match is returned. Falls back to keyword overlap ranking if
+	 * embeddings are unavailable, so recall degrades instead of failing.
+	 */
+	async search(query: string, opts: { category?: MemoryCategory; limit?: number } = {}): Promise<{ item: AgentMemoryItem; score: number }[]> {
+		const pool = this.query({ category: opts.category });
+		const ranked = (await this.plugin.memoryIndex.rank(query, pool)) ?? this.keywordRank(query, pool);
+		return opts.limit === undefined ? ranked : ranked.slice(0, Math.max(0, opts.limit));
+	}
+
+	private keywordRank(query: string, pool: AgentMemoryItem[]): { item: AgentMemoryItem; score: number }[] {
+		const terms = query.toLowerCase().split(/\W+/).filter((t) => t.length > 2);
+		return pool
+			.map((item) => {
+				const hay = `${item.content} ${item.provenance}`.toLowerCase();
+				return { item, score: terms.length === 0 ? 0 : terms.filter((t) => hay.includes(t)).length / terms.length };
+			})
+			.sort((a, b) => b.score - a.score);
 	}
 
 	/** Every item in this store's scope, live or superseded — the audit view (settings tab, or a future dedicated one). */

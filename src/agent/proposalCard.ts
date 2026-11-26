@@ -110,7 +110,7 @@ interface ItemHandle {
 }
 
 /**
- * One reviewable item (a control, a control+stage pair, or a whole session plan) as its own
+ * One reviewable item (a control or a control+stage pair) as its own
  * self-contained card: diffs, an explicit Accept/Reject pair (no decision is pre-selected — the
  * user must choose), and its own comment box. A rejection requires a non-empty comment before the
  * container's "Submit review" will accept it, since a reject with nothing to act on gives the
@@ -154,8 +154,8 @@ function renderItem(parent: HTMLElement, item: ReviewItem, onDecisionChange: () 
 		rejectBtn.toggleClass('is-selected', decision === 'rejected');
 		statusSpan.setText(decision === 'accepted' ? 'Accepted' : decision === 'rejected' ? 'Rejected' : 'Not yet decided');
 		commentWrap.toggleClass('auditor-agent-hidden', decision === null);
-		commentHint.setText(decision === 'rejected' ? 'Required: tell the agent what to change.' : 'Optional note.');
-		comment.placeholder = decision === 'rejected' ? 'What should change?' : 'Optional note for the agent…';
+		commentHint.setText(decision === 'rejected' ? 'Optional: tell the agent what to change.' : 'Optional note.');
+		comment.placeholder = decision === 'rejected' ? 'What should change? (optional)' : 'Optional note for the agent…';
 	};
 	refreshDecisionUi();
 
@@ -195,7 +195,7 @@ export interface ProposalCardHandle {
 	lock(text: string): void;
 }
 
-/** Renders the proposed changes as independently-decided items with a single bulk "Submit review" — resolves `decide` once the user has made an explicit choice for every item and submits. */
+/** Renders the proposed changes as independently-decided items with a single bulk "Submit review" — resolves `decide` once the user has made an explicit choice for every item and submits.  A rejection without a comment never blocks the submit; it simply carries no reason. */
 export function renderProposalCard(
 	parent: HTMLElement,
 	proposal: ReviewProposal,
@@ -255,13 +255,12 @@ export function renderProposalCard(
 		if (settled) return;
 		const undecided = handles.filter((h) => h.getDecision() === null).length;
 		const rejectedWithoutComment = handles.filter((h) => h.getDecision() === 'rejected' && h.getComment() === '').length;
-		const ready = undecided === 0 && rejectedWithoutComment === 0;
-		submitBtn.disabled = !ready;
+		submitBtn.disabled = undecided > 0;
 		submitHint.setText(
 			undecided > 0
 				? `${undecided} item${undecided === 1 ? '' : 's'} not yet decided`
 				: rejectedWithoutComment > 0
-					? `${rejectedWithoutComment} rejection${rejectedWithoutComment === 1 ? '' : 's'} need a comment`
+					? `${rejectedWithoutComment} rejection${rejectedWithoutComment === 1 ? '' : 's'} without a reason`
 					: '',
 		);
 	}

@@ -1,6 +1,6 @@
 import { Type } from '@google/genai';
 import type { DraftStage } from '../agent/types';
-import { str, truncate, type AgentTool } from '../agent/tools/types';
+import { clampInt, str, truncate, type AgentTool } from '../agent/tools/types';
 import type { ReaderDocument } from './readerAgent';
 import { CONTROLS_READER_ID, type SimilarControl } from './controlsReaderAgent';
 import { COORDINATOR_ID } from './coordinatorReviewer';
@@ -17,8 +17,24 @@ function timeoutOutput(readerId: string, e: unknown): { error: string } {
 	return { error: `${readerId} did not respond: ${e instanceof Error ? e.message : String(e)}` };
 }
 
-function formatDocuments(documents: ReaderDocument[]): Record<string, unknown>[] {
-	return documents.map((d) => ({ path: d.path, location: d.location, score: Number(d.score.toFixed(3)), text: truncate(d.text, 1500) }));
+/** Excerpt size used only when the writer doesn't set `excerptChars` itself. */
+const DEFAULT_EXCERPT_CHARS = 1500;
+
+/**
+ * Every matching DOCUMENT is represented once (its best-scoring excerpt) rather than once per chunk —
+ * several chunks of the same file would otherwise fill the reply with near-duplicate text. No cap is
+ * applied here: how many documents come back is the writer's own `limit`, and how long each excerpt
+ * is, its own `excerptChars`.
+ */
+function formatDocuments(documents: ReaderDocument[], excerptChars: number): { shown: Record<string, unknown>[]; totalDocuments: number } {
+	const bestByPath = new Map<string, ReaderDocument>();
+	for (const d of documents) {
+		const prior = bestByPath.get(d.path);
+		if (!prior || d.score > prior.score) bestByPath.set(d.path, d);
+	}
+	const ranked = [...bestByPath.values()].sort((a, b) => b.score - a.score);
+	const shown = ranked.map((d) => ({ path: d.path, location: d.location, score: Number(d.score.toFixed(3)), text: truncate(d.text, excerptChars) }));
+	return { shown, totalDocuments: ranked.length };
 }
 
 /**
@@ -36,7 +52,9 @@ function makeRequestTool(name: string, description: string, readerId: string, ti
 			parameters: {
 				type: Type.OBJECT,
 				properties: {
-					topic: { type: Type.STRING, description: 'Keyword-dense topic/query — the reader searches its index for this and remembers the mapping for next time.' },
+					topic: { type: Type.STRING, description: 'Keyword-dense topic/query — the reader searches its index for this; repeat requests are served from a cache that is invalidated when a source file changes.' },
+					limit: { type: Type.INTEGER, description: 'Maximum number of results per source (default 15, up to 1000). You decide: small for a focused lookup, large when the topic spans many documents.' },
+					excerptChars: { type: Type.INTEGER, description: `Characters of text per document (100–3000, default ${DEFAULT_EXCERPT_CHARS}). Ask for short excerpts when you only need to know WHICH documents match.` },
 				},
 				required: ['topic'],
 			},
@@ -45,21 +63,24 @@ function makeRequestTool(name: string, description: string, readerId: string, ti
 		run: async (args, ctx) => {
 			const topic = str(args.topic).trim();
 			if (!topic) return { ok: false, output: { error: 'topic is required.' }, summary: 'Empty topic' };
+			const limit = clampInt(args.limit, 15, 1, 1000);
+			const excerptChars = clampInt(args.excerptChars, DEFAULT_EXCERPT_CHARS, 100, 3000);
 			let reply: unknown;
 			try {
-				reply = await ctx.plugin.swarmBus.request(ctx.agentId, readerId, { topic }, { title: `${titlePrefix}: ${topic}` });
+				reply = await ctx.plugin.swarmBus.request(ctx.agentId, readerId, { topic, limit }, { title: `${titlePrefix}: ${topic}` });
 			} catch (e) {
 				return { ok: false, output: timeoutOutput(readerId, e), summary: `No reply from ${readerId}` };
 			}
 			const { documents } = reply as { documents: ReaderDocument[] };
 			if (marksCurrentEvidence && documents.length > 0) ctx.markCurrentEvidence();
+			const { shown, totalDocuments } = formatDocuments(documents, excerptChars);
 			return {
 				output: {
-					resultCount: documents.length,
-					documents: formatDocuments(documents),
+					resultCount: totalDocuments,
+					documents: shown,
 					...(documents.length === 0 ? { hint: `${readerId} found nothing for this topic. Try a different phrasing.` } : {}),
 				},
-				summary: `${documents.length} document(s) from ${readerId}`,
+				summary: `${totalDocuments} document(s) from ${readerId}`,
 			};
 		},
 	};

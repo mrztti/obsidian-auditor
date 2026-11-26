@@ -320,14 +320,19 @@ export class CoordinatorReviewer {
 		const decision = await host.requestApproval(proposal);
 
 		if (decision.rejected.includes(reviewItem.key)) {
-			const comment = decision.comments[reviewItem.key] ?? '(no comment given)';
+			host.reportApplied([]);
+			const comment = decision.comments[reviewItem.key] ?? '';
 			await this.memory.remember(
 				'acceptedDecision',
-				`${draft.controlId} (${stageLabel}): user REJECTED the coordinator's proposal. Reason: ${comment}`,
+				`${draft.controlId} (${stageLabel}): user REJECTED the coordinator's proposal. Reason: ${comment || '(none given)'}`,
 				draft.controlId,
 			);
 			this.upsertStatus(draft, 'rejected', comment, 0, conclusionText, rating);
-			host.reportApplied([]);
+			if (!comment) {
+				// No directions to act on — a blind redraft would just repeat the same draft.
+				new Notice(`Auditor: ${draft.controlId} was rejected without a reason — not sending it back for revision.`);
+				return;
+			}
 			this.bus.event(COORDINATOR_ID, draft.writerId, { status: 'revision', controlId: draft.controlId, comment }, `Sending ${draft.controlId} back to ${draft.writerId} for revision`);
 			new Notice(`Auditor: ${draft.controlId} was rejected — sending it back to ${draft.writerId} for revision.`);
 			this.requestRevision(draft.writerId, draft.controlId, draft.stage, comment);

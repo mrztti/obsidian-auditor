@@ -315,6 +315,7 @@ export class ExcelLinkModal extends Modal {
 		clearBtn.addEventListener('click', () => {
 			void (async () => {
 				this.plugin.settings.excelLink = { ...EMPTY_EXCEL_LINK };
+				this.plugin.settings.excelSyncRecords = {};
 				await this.plugin.saveSettings();
 				new Notice('Auditor: Excel link cleared.');
 				this.onSaved();
@@ -328,6 +329,9 @@ export class ExcelLinkModal extends Modal {
 				if (!this.selectedFile) { statusEl.setText('No spreadsheet selected.'); return; }
 				if (!this.keyColumn) { statusEl.setText('Choose a control-number column first.'); return; }
 				saveBtn.disabled = true;
+				// A different spreadsheet/sheet has no shared history with the old one — stale baselines would misclassify every control.
+				const prev = this.plugin.settings.excelLink;
+				if (prev.filePath !== this.selectedFile.path || prev.sheetName !== this.selectedSheet) this.plugin.settings.excelSyncRecords = {};
 				this.plugin.settings.excelLink = {
 					filePath: this.selectedFile.path,
 					sheetName: this.selectedSheet,
@@ -343,50 +347,4 @@ export class ExcelLinkModal extends Modal {
 			})();
 		});
 	}
-}
-
-/** Confirms a bulk overwrite before "Sync from Excel" runs — listing exactly which existing control notes would be overwritten, never just a bare count, so the decision is informed. Used by the Controls view's "Sync from Excel" button. */
-class ConfirmExcelOverwriteModal extends Modal {
-	private onDecide: (proceed: boolean) => void;
-	private decided = false;
-	private toOverwrite: string[];
-	private toCreate: number;
-
-	constructor(app: App, toOverwrite: string[], toCreate: number, onDecide: (proceed: boolean) => void) {
-		super(app);
-		this.toOverwrite = toOverwrite;
-		this.toCreate = toCreate;
-		this.onDecide = onDecide;
-		this.setTitle('Overwrite existing controls?');
-	}
-
-	onOpen(): void {
-		const { contentEl } = this;
-		contentEl.createEl('p', {
-			text: `Syncing from Excel will OVERWRITE ${this.toOverwrite.length} existing control note(s) with whatever is currently in the sheet` +
-				(this.toCreate > 0 ? `, and create ${this.toCreate} new one(s).` : '.'),
-		});
-		const listWrap = contentEl.createDiv('auditor-import-preview-wrap');
-		const list = listWrap.createEl('ul', { cls: 'auditor-import-overwrite-list' });
-		for (const number of this.toOverwrite) list.createEl('li', { text: number });
-
-		const actions = contentEl.createDiv('auditor-research-actions');
-		const cancelBtn = actions.createEl('button', { text: 'Cancel' });
-		cancelBtn.addEventListener('click', () => { this.decided = true; this.onDecide(false); this.close(); });
-		const confirmBtn = actions.createEl('button', { text: 'Overwrite and sync', cls: 'mod-warning' });
-		confirmBtn.addEventListener('click', () => { this.decided = true; this.onDecide(true); this.close(); });
-	}
-
-	onClose(): void {
-		this.contentEl.empty();
-		if (!this.decided) this.onDecide(false);
-	}
-}
-
-/** Resolves to true if there's nothing to overwrite (no confirmation needed) or the user confirmed the overwrite; false if they cancelled. */
-export function confirmExcelOverwrite(app: App, toOverwrite: string[], toCreate: number): Promise<boolean> {
-	if (toOverwrite.length === 0) return Promise.resolve(true);
-	return new Promise((resolve) => {
-		new ConfirmExcelOverwriteModal(app, toOverwrite, toCreate, resolve).open();
-	});
 }

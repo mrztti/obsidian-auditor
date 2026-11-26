@@ -21,6 +21,7 @@ import { AsyncMutex } from './asyncMutex';
 import { DraftQueue } from './agent/draftQueue';
 import { ResearchCache } from './agent/researchCache';
 import { AgentMemoryStore } from './agent/memory';
+import { MemoryIndex } from './agent/memoryIndex';
 import { AgentBus } from './swarm/bus';
 import { SwarmOrchestrator } from './swarm/orchestrator';
 import { SwarmOutboxView, SWARM_OUTBOX_VIEW_TYPE } from './swarm/outboxView';
@@ -78,6 +79,8 @@ export default class AuditorPlugin extends Plugin {
 	researchCache!: ResearchCache;
 	/** Durable agent facts that survive across chat sessions — see `AgentMemoryStore` (FR-6.3). */
 	agentMemory!: AgentMemoryStore;
+	/** Semantic retrieval over every agent's memory items — see `MemoryIndex`. */
+	memoryIndex!: MemoryIndex;
 	/** The control-writing agent swarm (orchestrator + reader/writer/verifier agents) — see `src/swarm/`. */
 	swarm!: SwarmOrchestrator;
 
@@ -108,6 +111,7 @@ export default class AuditorPlugin extends Plugin {
 			this.settings.embeddingModel,
 			this.rateLimiter,
 		);
+		this.memoryIndex = new MemoryIndex(embeddings);
 		this.geminiGenerate = new GeminiGenerate(
 			this.settings.geminiApiKey,
 			this.settings.generationModel,
@@ -754,7 +758,7 @@ export default class AuditorPlugin extends Plugin {
 	 */
 	/**
 	 * Returns the TFile it just wrote for the reference note, and one per evidence-goal note, so a
-	 * caller that needs to re-check these exact notes afterward (`SessionPlanStore`'s freshness check)
+	 * caller that needs to re-check these exact notes afterward (a freshness check)
 	 * can read them by direct TFile reference instead of re-resolving their paths — a just-created
 	 * file's path can briefly lag Obsidian's own vault index right after `vault.create()` resolves,
 	 * so a caller that has already been handed the real TFile shouldn't re-look-up its path at all.
@@ -905,7 +909,9 @@ export default class AuditorPlugin extends Plugin {
 		try {
 			const raw = await fs.readFile(this.agentMemoryFilePath(), 'utf8');
 			const items = JSON.parse(raw) as AgentMemoryItem[];
-			if (Array.isArray(items)) this.settings.agentMemory = items;
+			// Legacy: readers used to persist full document text here as `topicDocumentMap` items (hundreds of KB,
+			// rewritten on every save, never invalidated). They now use the in-memory research cache, so drop them.
+			if (Array.isArray(items)) this.settings.agentMemory = items.filter((m) => m.category !== 'topicDocumentMap');
 		} catch {
 			// No file yet (first run) or it's corrupted — start with whatever loadSettings already gave us.
 		}

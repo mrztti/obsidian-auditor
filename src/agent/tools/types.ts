@@ -2,7 +2,6 @@ import type { FunctionDeclaration } from '@google/genai';
 import type AuditorPlugin from '../../main';
 import type { ControlStore } from '../controlStore';
 import type { AgentMemoryStore } from '../memory';
-import type { SessionPlanStore } from '../sessionPlanStore';
 import type { AgentHost, AgentPlan, DraftStage } from '../types';
 import type { StepUsage } from '../usage';
 
@@ -11,19 +10,21 @@ export interface ToolContext {
 	/** Which `RoleAgent` instance is running this tool call (e.g. "writer-1", "chat") — used by swarm-messaging tools (`request_evidence`/`request_standards`) to address themselves as the sender on `plugin.swarmBus`. */
 	agentId: string;
 	controls: ControlStore;
-	sessionPlans: SessionPlanStore;
 	/** This agent's own scoped memory (`recall_memory`/`remember_fact`) — the single chat agent's is `plugin.agentMemory` (unscoped); each swarm specialist gets its own. */
 	memory: AgentMemoryStore;
-	/** True for the Reviewer's strict-revision agent: apply the reviewer's notes as written, without the drafting workflow's evidence/QA gates. */
-	strictRevision: boolean;
+	/** Set for the Reviewer's agent: it may only propose changes to these controls (one at a time), and every conclusion/rating change must have been drafted with `prepare_control_conclusion` and QA'd first. Null for every other agent. */
+	scopeControls: string[] | null;
 	host: AgentHost;
 	getPlan(): AgentPlan | null;
 	setPlan(plan: AgentPlan): void;
-	/** Whether this run has looked at any *current* evidence (the "evidence" or "interviewEvidence" indexes, or a session plan's captured results) — as opposed to reference reports, which are style-only. Checked before a conclusion/rating change is allowed to be proposed. */
+	/** Whether this run has looked at any *current* evidence (the "evidence" or "interviewEvidence" indexes) — as opposed to reference reports, which are style-only. Checked before a conclusion/rating change is allowed to be proposed. */
 	hasCurrentEvidence(): boolean;
 	markCurrentEvidence(): void;
 	/** Whether `qa_review_conclusion` (or `qa_review_conclusions_batch`) has passed for this exact (control, stage) in this run — required before propose_control_changes accepts a change to that stage's conclusion/rating. */
 	hasQaReview(controlNumber: string, stage: DraftStage): boolean;
+	/** Whether `prepare_control_conclusion` produced a draft for this exact (control, stage) in this run. */
+	hasDraft(controlNumber: string, stage: DraftStage): boolean;
+	markDraft(controlNumber: string, stage: DraftStage): void;
 	markQaReview(controlNumber: string, stage: DraftStage): void;
 	/** Whether Burn Mode (the boosted model) is active for the step currently in progress — a tool that produces a reviewable proposal tags it with this, so the UI can frame it accordingly. Also decides which price tier `recordUsage` bills a tool's own model call at. */
 	isBurnActive(): boolean;
