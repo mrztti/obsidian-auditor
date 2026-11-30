@@ -1,22 +1,11 @@
 import { Notice } from 'obsidian';
 import type AuditorPlugin from '../main';
 import { RunView, createBurnIcon } from '../agent/chatPanel';
+import { DraftingRunner } from '../agent/draftingRunner';
+import { DraftStore } from '../agent/draftStore';
 import type { AgentHost } from '../agent/types';
-import { formatUsageLine } from '../agent/usage';
+import { formatUsageLine, sumUsage, type StepUsage } from '../agent/usage';
 import type { ReviewerData } from './reviewerData';
-import { RevisionAgent } from './revisionAgent';
-
-let launchCounter = 0;
-
-/** The request for ONE control — the agent is run once per control, never on a batch. */
-function buildApplyPrompt(item: { number: string; notes: string }): string {
-	return [
-		`Apply the reviewer's notes to control ${item.number}. Gather the context you need, write the changes with prepare_control_conclusion, QA them, and propose them — for this control only.`,
-		'',
-		`Reviewer notes for control ${item.number}:`,
-		item.notes.trim(),
-	].join('\n');
-}
 
 /**
  * The Reviewer's third tab: lists the review-set controls that have notes, and launches an agent
@@ -27,7 +16,8 @@ export class ApplyTab {
 	private listEl: HTMLElement;
 	private runArea: HTMLElement;
 	private launchBtn!: HTMLButtonElement;
-	private agent: RevisionAgent | null = null;
+	/** The same per-control worker + review pipeline the chat's drafting queue uses, run one control at a time. */
+	private runner: DraftingRunner;
 	private run: RunView | null = null;
 	private excluded = new Set<string>();
 	/** Burn Mode for this tab's agent: quality-sensitive plan steps (drafting, QA) use the boosted model. Per-session UI state, same as the chat's. */
@@ -35,16 +25,17 @@ export class ApplyTab {
 	private stopRequested = false;
 
 	constructor(private root: HTMLElement, private plugin: AuditorPlugin, private data: ReviewerData) {
+		this.runner = new DraftingRunner(plugin, new DraftStore(), () => this.burnModeEnabled);
 		this.listEl = root.createDiv('auditor-rv-apply-list');
 		this.runArea = root.createDiv('auditor-rv-apply-run');
-		data.onChange(() => { if (!this.agent?.isRunning) this.renderList(); });
+		data.onChange(() => { if (!this.runner.isRunning) this.renderList(); });
 		this.renderList();
 	}
 
 	dispose(): void {
 		this.run?.cancelPending('The Reviewer was closed.');
 		this.stopRequested = true;
-		this.agent?.stop();
+		this.runner.stop();
 	}
 
 	/** Review-set controls that have notes — the ones an agent can act on. */
@@ -107,28 +98,27 @@ export class ApplyTab {
 
 	private updateLaunch(): void {
 		const n = this.selected().length;
-		const busy = this.agent?.isRunning ?? false;
+		const busy = this.runner.isRunning;
 		this.launchBtn.disabled = n === 0 || busy;
 		this.launchBtn.setText(busy ? 'Agent is working…' : `Launch agent on ${n} control${n === 1 ? '' : 's'}`);
 	}
 
 	private async launch(): Promise<void> {
 		const items = this.selected();
-		if (items.length === 0 || this.agent?.isRunning) return;
+		if (items.length === 0 || this.runner.isRunning) return;
 		if (!this.plugin.settings.geminiApiKey) {
 			new Notice('Auditor: add your Gemini API key in the plugin settings first.');
 			return;
 		}
-		const agent = new RevisionAgent(this.plugin, `reviewer-${++launchCounter}`);
-		this.agent = agent;
 		this.stopRequested = false;
+		const sessionUsage: StepUsage[] = [];
 		this.runArea.empty();
 		const scroll = () => { this.runArea.scrollTo({ top: this.runArea.scrollHeight, behavior: 'smooth' }); };
 		const sessionLine = this.runArea.createDiv('auditor-chat-session-usage auditor-agent-hidden');
 		this.updateLaunch();
 
-		// One control at a time: each gets its own fresh conversation, plan and review card, and the next
-		// control only starts once the previous one's write → QA → propose cycle has fully finished.
+		// One control at a time: each gets its own isolated worker, research, QA and review card, and the next
+		// control only starts once the previous one's write → QA → review cycle has fully finished.
 		const completed: string[] = [];
 		for (const [index, item] of items.entries()) {
 			if (this.stopRequested) break;
@@ -137,7 +127,7 @@ export class ApplyTab {
 				this.stopRequested = true;
 				run.cancelPending('The user stopped the run.');
 				run.setStatus('Stopping…');
-				agent.stop();
+				this.runner.stop();
 			}, scroll);
 			this.run = run;
 			const host: AgentHost = {
@@ -148,8 +138,9 @@ export class ApplyTab {
 					else if (event.type === 'tool_end') run.toolEnd(event.id, event.ok, event.summary);
 					else if (event.type === 'usage') {
 						run.updateUsage(event.stepId, event.usage, event.runTotals);
+						sessionUsage.push(event.usage);
 						sessionLine.removeClass('auditor-agent-hidden');
-						sessionLine.setText(`Session: ${formatUsageLine(event.sessionTotals)}`);
+						sessionLine.setText(`Session: ${formatUsageLine(sumUsage(sessionUsage))}`);
 					}
 					else if (event.type === 'context') run.updateContext(event.usage);
 					else if (event.type === 'compaction') run.noteCompaction(event.beforeTokens, event.afterTokens, event.duplicatesRemoved, event.elided);
@@ -160,7 +151,12 @@ export class ApplyTab {
 				requestCheckpoint: (info) => run.showCheckpoint(info),
 				requestErrorRecovery: (info) => run.showErrorRecovery(info),
 			};
-			await agent.runControl(item.number, buildApplyPrompt(item), host, () => this.burnModeEnabled);
+			// The notes are the user's instructions; the worker rewrites only the stage(s) they actually concern.
+			await this.runner.runStandalone(
+				{ items: [{ controlNumber: item.number, stages: ['stage1', 'stage2'], instructions: `Reviewer notes: ${item.notes.trim()}`, onlyAsNeeded: true }], guidance: '' },
+				host,
+				{ scopeToRequest: true },
+			);
 			if (!this.stopRequested) completed.push(item.number); // a stopped control isn't finished — don't offer to clear its notes
 		}
 		this.updateLaunch();

@@ -2,8 +2,9 @@ import { setIcon } from 'obsidian';
 import { diffWords } from './diff';
 import type { ApplyOutcome, ApprovalDecision, DiffEntry, ReviewItem, ReviewProposal } from './types';
 
+/** Rating codes are shown as-is: what each means is the user's own setting (rating definitions), not something to label here. */
 function optionLabel(opt: string): string {
-	return opt === '-' ? 'N/A (-)' : opt || '(none)';
+	return opt || '(none)';
 }
 
 function fillDiff(box: HTMLElement, before: string, after: string): void {
@@ -132,6 +133,16 @@ function renderItem(parent: HTMLElement, item: ReviewItem, onDecisionChange: () 
 		});
 	}
 	const badge = head.createSpan('auditor-proposal-badge');
+
+	for (const notice of item.notices ?? []) {
+		const box = card.createEl('details', { cls: `auditor-proposal-notice is-${notice.tone}` });
+		box.open = notice.tone === 'warning';
+		const summary = box.createEl('summary');
+		setIcon(summary.createSpan('auditor-proposal-notice-icon'), notice.tone === 'warning' ? 'alert-triangle' : 'info');
+		summary.createSpan({ text: notice.title });
+		const list = box.createEl('ul');
+		for (const line of notice.lines) list.createEl('li', { text: line });
+	}
 
 	for (const entry of item.entries) renderField(card, entry);
 

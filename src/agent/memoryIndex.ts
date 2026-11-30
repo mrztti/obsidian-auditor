@@ -39,7 +39,7 @@ export class MemoryIndex {
 		if (items.length === 0) return [];
 		try {
 			const missing = items.filter((m) => !this.vectors.has(m.id));
-			const toEmbed = [query, ...missing.map(MemoryIndex.textOf)];
+			const toEmbed = [query, ...missing.map((m) => MemoryIndex.textOf(m))];
 			const res = await this.embeddings.createEmbeddings(toEmbed);
 			if (res.status !== 'success' || !res.output || res.output.length !== toEmbed.length) return null;
 			const queryVec = res.output[0]!;

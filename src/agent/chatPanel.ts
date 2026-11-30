@@ -2,29 +2,14 @@ import { Notice, setIcon } from 'obsidian';
 import type AuditorPlugin from '../main';
 import { renderChatMarkdownInto } from '../markdown';
 import { ChatAgent } from './agent';
-import type { DraftQueueItem, DraftStage } from './draftQueue';
+import type { DraftStage } from './draftQueue';
+import { DraftingRunner } from './draftingRunner';
+import { DraftStore } from './draftStore';
 import { renderProposalCard, type ProposalCardHandle } from './proposalCard';
 import type { AgentEvent, AgentHost, AgentPlan, ApplyOutcome, ApprovalDecision, ContextUsageSnapshot, ErrorRecoverySnapshot, ExecutionDecision, ExecutionSnapshot, PlanStepStatus, ReviewProposal } from './types';
 import { formatTokens as formatTokensCompact, formatUsageLine, sumUsage, type StepUsage, type UsageTotals } from './usage';
 
 const STAGE_LABEL: Record<DraftStage, string> = { stage1: 'Stage 1', stage2: 'Stage 2' };
-
-/** Composes the message that launches a batch of queued drafting targets — instructs the agent to work through them one at a time, in full, rather than skimming across all of them. `guidance` is whatever the user typed in the prompt field alongside the queue. */
-function buildQueueLaunchPrompt(items: DraftQueueItem[], guidance: string): string {
-	const lines = items.map((item, i) => {
-		const parts = [`${i + 1}. Control ${item.controlNumber} — ${STAGE_LABEL[item.stage]}${item.topic ? ` (${item.topic})` : ''}`];
-		if (item.note.trim()) parts.push(`   Extra instructions for this item: ${item.note.trim()}`);
-		return parts.join('\n');
-	});
-	const prompt = [
-		`Write up the following ${items.length} queued conclusion${items.length === 1 ? '' : 's'}, one at a time, in the order listed. Quality over quantity: it is far better to finish fewer of these — done thoroughly, with real evidence and a genuine QA pass — than to rush through all of them.`,
-		'',
-		'Items:',
-		lines.join('\n'),
-	];
-	if (guidance) prompt.push('', 'Additional guidance from the user for these drafts (applies to every item above):', guidance);
-	return prompt.join('\n');
-}
 
 const STEP_ICONS: Record<PlanStepStatus, string> = {
 	pending: 'circle',
@@ -48,7 +33,7 @@ const SUGGESTIONS = [
 	'Find the evidence and standard clauses behind the access review control',
 ];
 
-/** One agent run as shown in the chat: live plan, activity log, proposal reviews and the final answer. Exported so other agent-backed panels (e.g. the swarm coordinator's) can reuse the same rendering instead of duplicating it. */
+/** One agent run as shown in the chat: live plan, activity log, proposal reviews and the final answer. Exported so other panels (the Reviewer) reuse the same rendering. */
 export class RunView {
 	readonly root: HTMLElement;
 	private statusEl: HTMLElement;
@@ -323,6 +308,12 @@ export class RunView {
 /** One agent session: transcript, agent runs with live plan + approvals, and the input box. Several of these can live side by side (see `ChatTabs`), each running its own agent at the same time. */
 export class ChatPanel {
 	private agent: ChatAgent;
+	/** This session's QA-checked drafts, shared by the chat agent and the drafting runner — they outlive a single run. */
+	private drafts = new DraftStore();
+	/** Runs per-control workers: launched directly by the drafting queue, or by the agent's draft_controls tool. */
+	private runner: DraftingRunner;
+	/** Every model call's usage in this session, whichever runner made it — the session total shown above the transcript. */
+	private sessionUsage: StepUsage[] = [];
 	private messagesEl!: HTMLElement;
 	private input!: HTMLTextAreaElement;
 	private emptyEl: HTMLElement | null = null;
@@ -336,14 +327,15 @@ export class ChatPanel {
 	private burnModeEnabled = false;
 
 	constructor(private container: HTMLElement, private plugin: AuditorPlugin, agentId: string, private onBusyChange: (busy: boolean) => void = () => {}) {
-		this.agent = new ChatAgent(plugin, agentId);
+		this.runner = new DraftingRunner(plugin, this.drafts, () => this.burnModeEnabled);
+		this.agent = new ChatAgent(plugin, agentId, this.drafts, this.runner);
 		this.render();
 		this.unsubscribeQueue = plugin.draftQueue.onChange(() => this.renderQueueChip());
 		this.renderQueueChip();
 	}
 
 	get isBusy(): boolean {
-		return this.agent.isRunning;
+		return this.agent.isRunning || this.runner.isRunning;
 	}
 
 	focusInput(): void {
@@ -411,6 +403,7 @@ export class ChatPanel {
 	dispose(): void {
 		this.currentRun?.cancelPending('The chat was closed.');
 		this.agent.stop();
+		this.runner.stop();
 		this.unsubscribeQueue();
 	}
 
@@ -463,6 +456,10 @@ export class ChatPanel {
 		const text = this.input.value.trim();
 		const queued = this.plugin.draftQueue.list();
 		const running = this.agent.isRunning;
+		if (this.runner.isRunning && !running) {
+			new Notice('Auditor: the drafting queue is still running. Wait for it to finish, or stop it first.');
+			return;
+		}
 		// An empty prompt is only meaningful as "start the queue" — and never while this agent is busy.
 		if (!text && (queued.length === 0 || running)) return;
 		if (!this.plugin.settings.geminiApiKey) {
@@ -478,15 +475,38 @@ export class ChatPanel {
 		}
 		if (queued.length > 0) {
 			// Taking the items and clearing the queue happen in one synchronous step, so two sessions can never launch the same items.
-			const prompt = buildQueueLaunchPrompt(queued, text);
 			this.plugin.draftQueue.clear();
 			const launched = `Drafting queue: ${queued.map((i) => `${i.controlNumber} (${STAGE_LABEL[i.stage]})`).join(', ')}.`;
 			this.addUserMessage(text ? `${text}\n\n${launched}` : `Launched the ${launched.charAt(0).toLowerCase()}${launched.slice(1)}`);
-			void this.startRun(prompt);
+			void this.startQueueRun(queued.map((i) => ({ controlNumber: i.controlNumber, stages: [i.stage], instructions: i.note })), text, launched);
 			return;
 		}
 		this.addUserMessage(text);
 		void this.startRun(text);
+	}
+
+	/**
+	 * The drafting queue runs straight through the runner — no chat-agent turn in between: each control
+	 * is researched and written by its own isolated worker (several at once), then ONE review card shows
+	 * every draft. The outcome is recorded in the conversation so a follow-up message can refer to it.
+	 */
+	private async startQueueRun(items: { controlNumber: string; stages: DraftStage[]; instructions: string }[], guidance: string, launched: string): Promise<void> {
+		const run = new RunView(this.messagesEl, this.plugin, () => {
+			run.cancelPending('The user stopped the run.');
+			run.setStatus('Stopping…');
+			this.runner.stop();
+		}, this.scrollToBottom);
+		this.currentRun = run;
+		this.scrollToBottom();
+		this.onBusyChange(true);
+		try {
+			const outcome = await this.runner.runStandalone({ items, guidance }, this.hostFor(run));
+			this.agent.appendExchange(`${guidance ? `${guidance}\n\n` : ''}${launched}`, `[Drafting queue result]\n${outcome.summary}`);
+		} finally {
+			if (this.currentRun === run) this.currentRun = null;
+			this.onBusyChange(false);
+		}
+		this.input.focus();
 	}
 
 	private async startRun(text: string): Promise<void> {
@@ -494,11 +514,23 @@ export class ChatPanel {
 			run.cancelPending('The user stopped the run.');
 			run.setStatus('Stopping…');
 			this.agent.stop();
+			this.runner.stop();
 		}, this.scrollToBottom);
 		this.currentRun = run;
 		this.scrollToBottom();
+		this.onBusyChange(true);
+		try {
+			await this.agent.run(text, this.hostFor(run), () => this.burnModeEnabled);
+		} finally {
+			if (this.currentRun === run) this.currentRun = null;
+			this.onBusyChange(false);
+		}
+		this.input.focus();
+	}
 
-		const host: AgentHost = {
+	/** Routes agent/runner events to a run card, and keeps this session's usage total. */
+	private hostFor(run: RunView): AgentHost {
+		return {
 			emit: (event) => {
 				if (event.type === 'plan') run.renderPlan(event.plan);
 				else if (event.type === 'note') run.addNote(event.text);
@@ -506,8 +538,9 @@ export class ChatPanel {
 				else if (event.type === 'tool_end') run.toolEnd(event.id, event.ok, event.summary);
 				else if (event.type === 'usage') {
 					run.updateUsage(event.stepId, event.usage, event.runTotals);
+					this.sessionUsage.push(event.usage);
 					this.sessionTotalEl.removeClass('auditor-agent-hidden');
-					this.sessionTotalEl.setText(`Session: ${formatUsageLine(event.sessionTotals)}`);
+					this.sessionTotalEl.setText(`Session: ${formatUsageLine(sumUsage(this.sessionUsage))}`);
 				}
 				else if (event.type === 'context') {
 					run.updateContext(event.usage);
@@ -523,13 +556,5 @@ export class ChatPanel {
 			requestCheckpoint: (info) => run.showCheckpoint(info),
 			requestErrorRecovery: (info) => run.showErrorRecovery(info),
 		};
-		this.onBusyChange(true);
-		try {
-			await this.agent.run(text, host, () => this.burnModeEnabled);
-		} finally {
-			if (this.currentRun === run) this.currentRun = null;
-			this.onBusyChange(false);
-		}
-		this.input.focus();
 	}
 }

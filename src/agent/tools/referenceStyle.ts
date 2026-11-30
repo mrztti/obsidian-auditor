@@ -5,10 +5,11 @@ import { clampInt, str, truncate, type AgentTool } from './types';
 const RESULT_WARNING = 'STYLE ONLY — a finalized, closed past engagement. Do not treat this as evidence, as fact, or as the current status of anything in this audit.';
 
 export const searchReferenceStyleTool: AgentTool = {
+	parallelSafe: true,
 	declaration: {
 		name: 'search_reference_style',
 		description:
-			'Search finalized audit reports from past, closed engagements — for WORDING AND STRUCTURE reference ONLY, never as evidence and never as a source of facts about the current audit. Use it only to see how a Stage 1/Stage 2 conclusion was phrased for a similar kind of control: sentence structure, tone, level of detail, how findings/observations/recommendations read. These reports say nothing about the current, up-to-date state of the control you are working on — every result is prefixed with a warning restating that. You must independently verify current compliance or remediation status from "evidence" and "interviewEvidence" (via search_documents) before writing or changing a conclusion or rating; a match here is never a substitute for that, and nothing retrieved here may be copied, paraphrased as fact, or cited in a conclusion.',
+			'Search finalized audit reports from past, closed engagements — for WORDING reference ONLY, and only where it is consistent with the current writing rules (which always win). Never evidence, never a source of facts about the current audit, and never something to copy, paraphrase as fact, or cite.',
 		parameters: {
 			type: Type.OBJECT,
 			properties: {
@@ -34,7 +35,7 @@ export const searchReferenceStyleTool: AgentTool = {
 				resultCount: results.length,
 				results: results.map((r) => ({ path: r.sourcePath, warning: RESULT_WARNING, text: truncate(r.text, 1200) })),
 				...(results.length === 0 ? { hint: 'No stylistic precedent found — write directly from the requirement and current evidence.' } : {}),
-				reminder: 'Before writing or changing a conclusion or rating, verify the CURRENT status with search_documents against "evidence" and/or "interviewEvidence" — this is required and checked before propose_control_changes will accept a conclusion/rating change.',
+				reminder: 'The current writing rules take precedence over anything here. Conclusions rest only on current evidence (find_evidence / search_documents).',
 			},
 			summary: `${results.length} style reference${results.length === 1 ? '' : 's'} found (not evidence)${hit ? ' (cached)' : ''}`,
 		};

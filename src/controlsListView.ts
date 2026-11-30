@@ -1,4 +1,4 @@
-import { Notice, TFile, setIcon } from 'obsidian';
+import { Notice, TFile } from 'obsidian';
 import type AuditorPlugin from './main';
 import type { ControlRecord } from './controlNote';
 import type { DraftStage } from './agent/draftQueue';
@@ -76,8 +76,8 @@ export function renderControlsList(
 		for (const [number, el] of rowEls) {
 			const on = selection.selected.has(number);
 			el.toggleClass('is-selected', on);
-			(el.querySelector('input[type=checkbox]') as HTMLInputElement | null)?.toggleAttribute('checked', on);
-			const box = el.querySelector('input[type=checkbox]') as HTMLInputElement | null;
+			el.querySelector<HTMLInputElement>('input[type=checkbox]')?.toggleAttribute('checked', on);
+			const box = el.querySelector<HTMLInputElement>('input[type=checkbox]');
 			if (box) box.checked = on;
 		}
 		const n = orderedNumbers.filter((x) => selection.selected.has(x)).length;

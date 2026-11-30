@@ -3,7 +3,6 @@ import { TFile } from 'obsidian';
 import type AuditorPlugin from './main';
 import { ControlStore } from './agent/controlStore';
 import {
-	CONTROL_FIELD_KEYS,
 	CONTROL_FIELD_LABELS,
 	buildControlNoteContent,
 	parseControlNoteContent,
@@ -13,7 +12,7 @@ import {
 } from './controlNote';
 import type { ExcelLinkConfig, ExcelSyncRecord } from './settings';
 import { enforceSectionSpacing, normalizeRating, sanitizeForExcel } from './excelText';
-import { canonicalFields, classify, fieldsKeyFor, hashFields, mappedFields, type SheetFields } from './excelSyncState';
+import { canonicalFields, classify, fieldText, fieldsKeyFor, hashFields, mappedFields, type SheetFields } from './excelSyncState';
 import { readWorkbookPreview, readWorkbookRows } from './controlImport';
 
 export function isExcelLinkConfigured(config: ExcelLinkConfig): boolean {
@@ -129,7 +128,7 @@ export async function syncToExcel(plugin: AuditorPlugin): Promise<SyncToExcelRes
 		const rowNumber = rowByNumber.get(number);
 		if (!rowNumber) { result.notInSheet++; continue; }
 
-		const localCanon = canonicalFields(fields, record as unknown as Record<string, unknown>);
+		const localCanon = canonicalFields(fields, record);
 		const sheetRaw: SheetFields = {};
 		for (const f of fields) sheetRaw[f] = cellValueToString(sheet.cell(rowNumber, config.mapping[f]!).value());
 		const sheetCanon = canonicalFields(fields, sheetRaw);
@@ -159,7 +158,7 @@ export async function syncToExcel(plugin: AuditorPlugin): Promise<SyncToExcelRes
 
 		for (const f of fields) {
 			const cell = sheet.cell(rowNumber, config.mapping[f]!);
-			const raw = String((record as unknown as Record<string, unknown>)[f] ?? '');
+			const raw = fieldText((record as unknown as Record<string, unknown>)[f]);
 			cell.value(f === 'todConclusion' || f === 'toeConclusion' ? buildConclusionCellValue(raw, readCellFontStyle(cell)) : sanitizeForExcel(raw));
 		}
 		plugin.settings.excelSyncRecords[number] = { hash: localHash, syncedAt: now, via: 'export', fieldsKey };
@@ -241,7 +240,7 @@ export async function planSyncFromExcel(plugin: AuditorPlugin): Promise<SyncPlan
 		for (const f of fields) sheet[f] = row[colIndex(config.mapping[f]!)] ?? '';
 		const existing = byNumber.get(number);
 		const sheetCanon = canonicalFields(fields, sheet);
-		const localCanon = existing ? canonicalFields(fields, existing.record as unknown as Record<string, unknown>) : null;
+		const localCanon = existing ? canonicalFields(fields, existing.record) : null;
 		const sheetHash = await hashFields(fields, sheetCanon);
 		const localHash = localCanon ? await hashFields(fields, localCanon) : null;
 		const planned: PlannedRow = { number, existing, sheet, sheetHash, localHash };
@@ -291,7 +290,7 @@ export async function applySyncFromExcel(plugin: AuditorPlugin, plan: SyncPlan, 
 			if (row.existing) {
 				// Re-verify right before writing: the note may have been edited while the dialog was open.
 				const fresh = parseControlNoteContent(await plugin.app.vault.read(row.existing.file), row.existing.file.basename);
-				const freshHash = await hashFields(fields, canonicalFields(fields, fresh as unknown as Record<string, unknown>));
+				const freshHash = await hashFields(fields, canonicalFields(fields, fresh));
 				if (freshHash !== row.localHash) throw new Error('The note changed while syncing — run the sync again.');
 				base = { ...fresh, comments: [...fresh.comments] };
 			} else {

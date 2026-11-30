@@ -1,103 +1,139 @@
 import { Type } from '@google/genai';
+import { buildWritingContext } from '../../writing/writingContext';
+import { CURRENT_EVIDENCE_KINDS } from '../evidenceLedger';
+import { lessonsForControl } from '../lessons';
+import { isRatingCode, qaWithRepair, storeDraft, type PipelineEnv } from '../conclusionPipeline';
 import type { DraftStage } from '../types';
 import { str, type AgentTool } from './types';
 
 const STAGE_LABEL: Record<DraftStage, string> = { stage1: 'Stage 1', stage2: 'Stage 2' };
 const VALID_STAGES: DraftStage[] = ['stage1', 'stage2'];
-const VALID_RATINGS = new Set(['C', 'C*', 'NC']);
+/** Evidence may come from current evidence, interview notes, and (as requirement context only) the standards. */
+const DRAFTABLE_SOURCES = new Set([...CURRENT_EVIDENCE_KINDS, 'standards']);
+
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []);
 
 /**
- * The agent's single, explicit way to draft a Stage 1/Stage 2 conclusion — replaces free-form
- * prompting (FR-2.1). Takes a compact, already-researched evidence context (the agent is expected
- * to have done its own research via search_documents/read_document first and condense it here,
- * rather than this tool re-researching or the agent pasting full documents in) plus the control
- * text, and produces a structured draft per requested stage: conclusion text, rating, and —
- * critically — assumptions and unresolved issues kept SEPARATE from the conclusion itself, so a
- * gap can never be silently read as "satisfied" just because the conclusion text reads cleanly.
- * This never writes anything; the draft still has to pass QA and then propose_control_changes.
+ * Writes one control's Stage 1 and/or Stage 2 conclusion end to end, in ONE tool call:
+ *  1. loads the control (text, audit guidance, existing conclusions) itself — the agent never copies them in;
+ *  2. pulls the cited evidence VERBATIM from the evidence ledger by id;
+ *  3. injects the reviewer feedback and lessons relevant to this control;
+ *  4. drafts with the full writing context, then runs independent QA with bounded self-repair;
+ *  5. stores the result in the session's draft store, where `propose_control_changes` picks it up by key.
+ * The agent only gets a compact result back (rating, QA verdict, findings, gaps) — never the full
+ * text to relay.
  */
 export const prepareControlConclusionTool: AgentTool = {
+	parallelSafe: true,
 	declaration: {
 		name: 'prepare_control_conclusion',
 		description:
-			'Draft a control\'s Stage 1 and/or Stage 2 conclusion. This is the ONLY way to draft a conclusion — use it instead of writing the conclusion text yourself in a tool call or reply. Pass a compact synthesis of what you already found (cachedEvidenceContext), not full documents — you should have already gathered the evidence with search_documents/read_document before calling this. Returns a draft per stage with its own assumptions and unresolvedIssues kept separate from the conclusion text — a gap is never silently folded into "looks fine". The draft is NOT saved and does not pass QA by itself: call qa_review_conclusions_batch (or qa_review_conclusion) on the result next, then propose_control_changes. To revise after a rejection, call this again with priorConclusion and requestedChanges set from the reviewer\'s comment — only for the rejected stage(s), not the whole control.',
+			'Write, QA-check and store a control\'s Stage 1 and/or Stage 2 conclusion. Give it the ids of the evidence you retrieved (from find_evidence / search_documents / read_document) — the tool reads the control and the evidence text itself; never paste documents or the control text. It drafts against the configured writing rules, runs an independent QA check (repairing what QA flags), and stores the result as a draft. It returns the rating, the QA verdict with any findings, and the evidence gaps. If QA still fails, either gather the missing evidence and call this again, or leave it — the reviewer sees the findings next to the draft.',
 		parameters: {
 			type: Type.OBJECT,
 			properties: {
-				controlId: { type: Type.STRING, description: 'Exact control number (must have been read with get_controls).' },
-				stages: { type: Type.ARRAY, items: { type: Type.STRING, enum: VALID_STAGES }, description: 'Which stage(s) to draft in this one call — both at once if you have evidence for both.' },
-				controlText: { type: Type.STRING, description: 'The control/requirement text, as read from get_controls.' },
-				evidenceReferences: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'File paths / document names actually backing this draft — every one must be something you retrieved, never invented. Echoed back on the result for traceability.' },
-				cachedEvidenceContext: { type: Type.STRING, description: 'Your own compact synthesis of the relevant evidence/interview findings — references and key facts, not full document dumps.' },
-				priorConclusion: { type: Type.STRING, description: 'The existing conclusion text, when revising one that already exists (e.g. after a rejection, or extending prior work). Empty for a first draft.' },
-				requestedChanges: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Specific changes to make, e.g. a reviewer\'s rejection comment. Only set when revising.' },
-				writingStyleProfileId: { type: Type.STRING, description: 'The configured writing-style profile id this draft is intended to pass QA under (informational — QA itself always uses whatever is currently configured in settings).' },
+				controlId: { type: Type.STRING, description: 'Exact control number.' },
+				stages: { type: Type.ARRAY, items: { type: Type.STRING, enum: VALID_STAGES }, description: 'Which stage(s) to write — both in one call when both are requested.' },
+				evidenceIds: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Ids (e.g. "ev3") of the retrieved evidence this conclusion should rest on. Empty only if nothing relevant exists — the conclusion will then state the gap.' },
+				notes: { type: Type.STRING, description: 'Optional: your interpretation for the writer — how the pieces of evidence relate to the requirement, contradictions you noticed, what is missing. Not a substitute for evidence ids.' },
+				requestedChanges: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Specific changes to make when revising (e.g. the reviewer\'s rejection comment, verbatim).' },
 			},
-			required: ['controlId', 'stages', 'controlText', 'evidenceReferences'],
+			required: ['controlId', 'stages', 'evidenceIds'],
 		},
 	},
-	label: (a) => `Drafting ${Array.isArray(a.stages) ? (a.stages as string[]).map((s) => STAGE_LABEL[s as DraftStage] ?? s).join(' + ') : 'conclusion'} for ${str(a.controlId)}`,
+	label: (a) => `Writing ${Array.isArray(a.stages) ? (a.stages as string[]).map((s) => STAGE_LABEL[s as DraftStage] ?? s).join(' + ') : 'conclusion'} for ${str(a.controlId)}`,
 	run: async (args, ctx) => {
 		const controlId = str(args.controlId).trim();
-		const controlText = str(args.controlText).trim();
 		if (!controlId) return { ok: false, output: { error: 'controlId is required.' }, summary: 'Missing control id' };
-		if (!controlText) return { ok: false, output: { error: 'controlText is required — read it with get_controls first.' }, summary: 'Missing control text' };
-
-		const rawStages = Array.isArray(args.stages) ? (args.stages as unknown[]) : [];
-		const stages = rawStages.filter((s): s is DraftStage => VALID_STAGES.includes(s as DraftStage));
-		if (stages.length === 0) return { ok: false, output: { error: 'stages must include at least one of "stage1", "stage2".' }, summary: 'No stage requested' };
-
-		if (!ctx.hasCurrentEvidence()) {
-			return {
-				ok: false,
-				output: { error: 'This run has not looked at any current evidence yet — call search_documents/read_document (against "evidence" and/or "interviewEvidence") before drafting.' },
-				summary: 'Blocked: no current evidence gathered',
-			};
+		if (ctx.scopeControls && !ctx.scopeControls.includes(controlId)) {
+			return { ok: false, output: { error: `This task only covers ${ctx.scopeControls.join(', ')}.` }, summary: `Blocked: ${controlId} is out of scope` };
+		}
+		const stages = strings(args.stages).filter((s): s is DraftStage => VALID_STAGES.includes(s as DraftStage));
+		if (stages.length === 0) return { ok: false, output: { error: 'stages must include "stage1" and/or "stage2".' }, summary: 'No stage requested' };
+		if (!ctx.ledger.searchedCurrentEvidence) {
+			return { ok: false, output: { error: 'No current evidence has been retrieved in this task yet — call find_evidence (or search_documents) first.' }, summary: 'Blocked: no current evidence retrieved' };
 		}
 
-		const evidenceReferences = Array.isArray(args.evidenceReferences) ? (args.evidenceReferences as unknown[]).filter((v): v is string => typeof v === 'string') : [];
-		const requestedChanges = Array.isArray(args.requestedChanges) ? (args.requestedChanges as unknown[]).filter((v): v is string => typeof v === 'string') : [];
-		const priorConclusion = str(args.priorConclusion);
-		const cachedEvidenceContext = str(args.cachedEvidenceContext);
+		const { found: evidence, unknown } = ctx.ledger.resolve(strings(args.evidenceIds));
+		if (unknown.length > 0) {
+			return { ok: false, output: { error: `Unknown evidence id(s): ${unknown.join(', ')}. Use only ids returned by find_evidence, search_documents or read_document in this task.` }, summary: 'Blocked: unknown evidence ids' };
+		}
+		const notCitable = evidence.filter((e) => !DRAFTABLE_SOURCES.has(e.source));
+		if (notCitable.length > 0) {
+			return { ok: false, output: { error: `${notCitable.map((e) => e.id).join(', ')} come from ${[...new Set(notCitable.map((e) => e.source))].join(', ')} — other controls' write-ups are never evidence. Remove them.` }, summary: 'Blocked: non-evidence sources cited' };
+		}
 
-		// Always send the explicit rules for EVERY stage being drafted (see `writingRulesBlock`).
-		const writingRules = { stage1: ctx.plugin.settings.defaultWritingRules, stage2: ctx.plugin.settings.defaultStage2WritingRules };
-		const guidance = (await ctx.controls.load([controlId])).found[0]?.record.auditGuidance ?? '';
+		const { found } = await ctx.controls.load([controlId]);
+		const record = found[0]?.record;
+		if (!record) return { ok: false, output: { error: `Control ${controlId} not found.` }, summary: `Control ${controlId} not found` };
+		const control = { number: record.number, text: record.control, guidance: record.auditGuidance };
 
-		const model = ctx.isBurnActive() ? ctx.plugin.settings.boostedModel.trim() || undefined : undefined;
-		const result = await ctx.callWithRecovery(() => ctx.plugin.geminiGenerate.prepareControlConclusion(
-			controlText,
+		const lessons = await lessonsForControl(ctx.plugin, { number: control.number, text: control.text }, stages);
+		const env: PipelineEnv = {
+			plugin: ctx.plugin,
+			model: ctx.isBurnActive() ? ctx.plugin.settings.boostedModel.trim() || undefined : undefined,
+			recordUsage: (meta) => { ctx.recordUsage(meta); },
+			callWithRecovery: (fn) => ctx.callWithRecovery(fn),
+		};
+
+		const drafted = await ctx.callWithRecovery(() => ctx.plugin.geminiGenerate.prepareControlConclusion({
+			controlNumber: control.number,
+			controlText: control.text,
 			stages,
-			cachedEvidenceContext,
-			priorConclusion,
-			requestedChanges,
-			writingRules,
-			guidance,
-			model,
-		));
-		ctx.recordUsage(result.usage);
-		ctx.markCurrentEvidence();
-		for (const s of result.stages) ctx.markDraft(controlId, s.stage);
+			writingContext: buildWritingContext(ctx.plugin, { stages, purpose: 'draft', guidance: control.guidance, lessons }),
+			evidence,
+			notes: str(args.notes),
+			priorConclusions: { stage1: record.todConclusion, stage2: record.toeConclusion },
+			requestedChanges: strings(args.requestedChanges),
+			userInstructions: ctx.itemInstructions(control.number),
+		}, env.model));
+		ctx.recordUsage(drafted.usage);
 
-		const stagesOut = result.stages.map((s) => ({
-			controlId,
+		const byStage = new Map(drafted.stages.filter((s) => stages.includes(s.stage)).map((s) => [s.stage, s]));
+		const missing = stages.filter((s) => !byStage.has(s));
+		const qa = await qaWithRepair(env, control, lessons, [...byStage.values()].map((s) => ({
 			stage: s.stage,
-			conclusionText: s.conclusionText,
-			rating: VALID_RATINGS.has(s.rating) ? s.rating : 'NC',
-			evidenceReferences,
-			assumptions: s.assumptions,
-			unresolvedIssues: s.unresolvedIssues,
-		}));
-		const gaps = stagesOut.filter((s) => s.unresolvedIssues.length > 0);
+			conclusion: s.conclusionText,
+			rating: isRatingCode(s.rating) ? s.rating : '-',
+			evidence,
+		})));
 
+		const out = [...qa.values()].map((o) => {
+			const draft = byStage.get(o.stage)!;
+			const stored = storeDraft(ctx.plugin, ctx.drafts, control, o, {
+				citedEvidenceIds: draft.citedEvidenceIds ?? [],
+				assumptions: draft.assumptions ?? [],
+				unresolvedIssues: draft.unresolvedIssues ?? [],
+				baseline: {
+					controlText: record.control,
+					conclusion: o.stage === 'stage1' ? record.todConclusion : record.toeConclusion,
+					rating: o.stage === 'stage1' ? record.todRating : record.toeRating,
+				},
+				lessonsUsed: lessons.map((l) => l.text),
+			});
+			return {
+				draft: stored.key,
+				stage: o.stage,
+				rating: o.rating,
+				qa: o.passed ? 'passed' : 'failed',
+				qaChecks: o.attempts,
+				...(o.passed ? {} : { qaFindings: o.findings }),
+				unresolvedIssues: stored.unresolvedIssues,
+				citedEvidence: stored.citedEvidenceIds,
+			};
+		});
+		const failed = out.filter((o) => o.qa === 'failed');
 		return {
 			output: {
-				controlId,
-				stages: stagesOut,
-				nextStep: 'Not saved yet. Call qa_review_conclusions_batch (or qa_review_conclusion) for each stage drafted here before proposing it.',
-				...(gaps.length > 0 ? { warning: `${gaps.length} stage(s) have unresolved issues — reflect them honestly in the rating/comments, do not paper over them.` } : {}),
+				controlId: control.number,
+				stages: out,
+				...(missing.length > 0 ? { notDrafted: missing, note: 'The writer returned nothing for these stages — call again for them.' } : {}),
+				...(lessons.length > 0 ? { lessonsApplied: lessons.length } : {}),
+				nextStep: failed.length === 0
+					? 'Stored and QA-passed. Nothing to copy — it is proposed by its draft key.'
+					: 'Stored, but QA could not confirm it. If a finding points to MISSING evidence, retrieve it and call this tool again for that stage; if it is about wording only, leave it — the reviewer will see the findings next to the draft.',
 			},
-			summary: `Drafted ${controlId}: ${stagesOut.map((s) => `${STAGE_LABEL[s.stage]}=${s.rating}`).join(', ')}`,
+			summary: `${control.number}: ${out.map((o) => `${STAGE_LABEL[o.stage]}=${o.rating} (QA ${o.qa}${o.qaChecks > 1 ? ` after ${o.qaChecks} checks` : ''})`).join(', ')}`,
 		};
 	},
 };

@@ -15,10 +15,9 @@ export const AGENT_WRITABLE_CATEGORIES: MemoryCategory[] = ['engagementConfig', 
  * supersede, only marked `supersededBy`, so the store doubles as its own audit log; `query()` only
  * ever returns live (non-superseded, non-expired) items.
  *
- * `agentId`, when given, scopes every read/write to that agent's own items only — used by the
- * swarm's specialist agents so e.g. one writer's remembered facts never leak into another's. The
- * single interactive chat agent omits it (unchanged from before this field existed), reading/writing
- * only items with no `agentId` of their own.
+ * `agentId`, when given, scopes every read/write to that agent's own items only. The chat agent and
+ * its per-control workers omit it, sharing the items with no `agentId` (legacy items written by the
+ * retired swarm's specialists keep theirs and are simply never surfaced).
  */
 export class AgentMemoryStore {
 	constructor(private plugin: AuditorPlugin, private agentId?: string) {}
@@ -81,7 +80,7 @@ export class AgentMemoryStore {
 		category: MemoryCategory,
 		content: string,
 		provenance: string,
-		opts: { supersedes?: string; retentionUntil?: string } = {},
+		opts: { supersedes?: string; retentionUntil?: string; extra?: Pick<AgentMemoryItem, 'stage' | 'controlNumber' | 'rulesHash' | 'seen' | 'active' | 'source' | 'lessonScope'> } = {},
 	): Promise<AgentMemoryItem> {
 		const item: AgentMemoryItem = {
 			id: newId(),
@@ -93,6 +92,7 @@ export class AgentMemoryStore {
 			createdAt: new Date().toISOString(),
 			retentionUntil: opts.retentionUntil,
 			agentId: this.agentId,
+			...(opts.extra ?? {}),
 		};
 		if (opts.supersedes) {
 			const prior = this.items.find((m) => m.id === opts.supersedes && !m.supersededBy && this.ownedByMe(m));
@@ -103,8 +103,8 @@ export class AgentMemoryStore {
 		}
 		this.items.push(item);
 		this.evictIfNeeded();
-		await this.plugin.saveSettings();
-		await this.plugin.saveAgentMemoryFile();
+		// Debounced: a review of 19 controls writes dozens of items, which used to mean dozens of full rewrites of both data.json and agent-memory.json.
+		this.plugin.scheduleMemorySave();
 		return item;
 	}
 
@@ -127,7 +127,6 @@ export class AgentMemoryStore {
 	/** Clears only this store's own scope — a per-agent store never touches another agent's (or the shared chat's) items. */
 	async clear(): Promise<void> {
 		this.plugin.settings.agentMemory = this.items.filter((m) => !this.ownedByMe(m));
-		await this.plugin.saveSettings();
 		await this.plugin.saveAgentMemoryFile();
 	}
 }

@@ -13,7 +13,6 @@ import { resolveSyncConflicts } from './excelConflictModal';
 import { applySyncFromExcel, isExcelLinkConfigured, planSyncFromExcel, syncToExcel } from './excelLink';
 import { EvidenceGoalsModal } from './evidenceGoalsModal';
 import { ExportControlsModal } from './exportControlsModal';
-import { SwarmExportModal } from './swarm/exportModal';
 import type { DraftStage } from './agent/draftQueue';
 import { READINESS_LABELS, ratingClass, readinessState, renderControlsList, type ListSelection } from './controlsListView';
 
@@ -61,20 +60,6 @@ interface ControlFilters {
 
 function emptyFilters(): ControlFilters {
 	return { sessions: new Set(), standards: new Set(), topics: new Set(), statuses: new Set(), minRating: '', commentsOnly: false, unratedOnly: false, searchQuery: '' };
-}
-
-/** Human-readable summary of the active filters — shown in the Rapid Fire export confirmation (FR-8.1) and stored on the resulting batch as a frozen label, never re-evaluated against live filter state. */
-function describeFilters(filters: ControlFilters): string {
-	const parts: string[] = [];
-	if (filters.sessions.size > 0) parts.push(`session: ${[...filters.sessions].join(', ')}`);
-	if (filters.standards.size > 0) parts.push(`standard: ${[...filters.standards].join(', ')}`);
-	if (filters.topics.size > 0) parts.push(`topic: ${[...filters.topics].join(', ')}`);
-	if (filters.statuses.size > 0) parts.push(`status: ${[...filters.statuses].join(', ')}`);
-	if (filters.minRating) parts.push(`rating ≥ ${filters.minRating}`);
-	if (filters.commentsOnly) parts.push('has comments');
-	if (filters.unratedOnly) parts.push('unrated');
-	if (filters.searchQuery.trim()) parts.push(`search: "${filters.searchQuery.trim()}"`);
-	return parts.join('; ');
 }
 
 function matchesFilters(record: ControlRecord, filters: ControlFilters): boolean {
@@ -291,7 +276,6 @@ export class ControlsView extends ItemView {
 		unratedOnlyLabel.createSpan({ text: 'Unrated only' });
 		const clearBtn = filtersRow.createEl('button', { text: 'Clear filters' });
 		const exportBtn = filtersRow.createEl('button', { text: 'Export…' });
-		const swarmExportBtn = filtersRow.createEl('button', { text: 'Export to swarm…' });
 		const status = filtersRow.createDiv('auditor-controls-count');
 
 		const scrollArea = container.createDiv('auditor-controls-scroll-area');
@@ -475,9 +459,6 @@ export class ControlsView extends ItemView {
 		});
 		exportBtn.addEventListener('click', () => {
 			new ExportControlsModal(this.app, this.plugin, currentlyFiltered()).open();
-		});
-		swarmExportBtn.addEventListener('click', () => {
-			new SwarmExportModal(this.app, this.plugin, currentlyFiltered(), describeFilters(filters)).open();
 		});
 		void load();
 	}

@@ -97,6 +97,8 @@ export interface ReviewItem {
 	entries: DiffEntry[];
 	/** Link shown next to the title that takes the user to the thing being changed (a control note, or the session plan view). */
 	open?: { label: string; run: () => void };
+	/** Shown above the diffs — e.g. QA could not confirm this draft (with its findings), or the evidence gaps. */
+	notices?: { tone: 'warning' | 'info'; title: string; lines: string[] }[];
 }
 
 export interface ReviewProposal {

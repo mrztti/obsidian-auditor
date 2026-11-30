@@ -1,4 +1,5 @@
 import { ItemView, Notice, TFile, WorkspaceLeaf } from 'obsidian';
+import { buildWritingContext } from './writing/writingContext';
 import type AuditorPlugin from './main';
 import type { StoreKind } from './main';
 import type {
@@ -1448,7 +1449,8 @@ export class AuditorView extends ItemView {
 				understanding,
 				evidenceContext,
 				similarContext,
-				this.pipelineState.writingRules,
+				// The pipeline's own (per-draft editable) Stage 1 rules, plus prohibited wording and rating definitions.
+				buildWritingContext(this.plugin, { stages: ['stage1'], purpose: 'draft', rulesOverride: { stage1: this.pipelineState.writingRules } }),
 				this.pipelineState.finalizationGuidance,
 			);
 			this.pipelineState.draftRecord = {
@@ -1776,7 +1778,7 @@ export class AuditorView extends ItemView {
 			standardsContext,
 			interviewContext,
 			relatedContext,
-			this.plugin.settings.defaultStage2WritingRules,
+			buildWritingContext(this.plugin, { stages: ['stage2'], purpose: 'draft', guidance: record.auditGuidance }),
 			'',
 		);
 

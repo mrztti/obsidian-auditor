@@ -2,7 +2,7 @@
 
 export type ControlRating = '' | 'C' | 'C*' | 'NC' | '-';
 
-/** C = conform, C* = conform but with observation, NC = non-conform with recommendation, - = not applicable. */
+/** The rating codes a conclusion can carry. What each MEANS is a user setting (`ratingDefinitions`), never assumed in code. */
 export const CONTROL_RATINGS: ControlRating[] = ['', 'C', 'C*', 'NC', '-'];
 
 export const CONTROL_STATUSES = ['To-Do', 'Under Review', 'Problem', 'Draft', 'Done'];

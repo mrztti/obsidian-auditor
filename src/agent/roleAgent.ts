@@ -1,10 +1,12 @@
 import { ApiError, type Content, type Part } from '@google/genai';
 import type AuditorPlugin from '../main';
-import { ControlStore } from '../agent/controlStore';
-import type { AgentMemoryStore } from '../agent/memory';
-import type { AgentTool, ToolContext, ToolResult } from '../agent/tools/types';
-import type { AgentHost, AgentPlan, ContextStatus, ContextUsageSnapshot, ExecutionSnapshot } from '../agent/types';
-import { computeStepUsage, sumUsage, type ModelTier, type StepUsage } from '../agent/usage';
+import { ControlStore } from './controlStore';
+import { DraftStore } from './draftStore';
+import { EvidenceLedger } from './evidenceLedger';
+import type { AgentMemoryStore } from './memory';
+import type { AgentTool, DraftingService, ToolContext, ToolResult } from './tools/types';
+import type { AgentHost, AgentPlan, ContextStatus, ContextUsageSnapshot, ExecutionSnapshot } from './types';
+import { computeStepUsage, sumUsage, type ModelTier, type StepUsage } from './usage';
 
 /**
  * The run pauses for a routine checkpoint every this many completed steps (FR-4.1) — this is the
@@ -43,9 +45,12 @@ function isRetryableProviderError(e: unknown): boolean {
 const delay = (ms: number): Promise<void> => new Promise((resolve) => window.setTimeout(resolve, ms));
 
 /** Tool responses whose most recent occurrence is never elided by compaction — they carry rejected-review comments, QA findings or unresolved issues that FR-6.4 explicitly requires compaction to preserve. */
-const CRITICAL_TOOL_NAMES = new Set(['propose_control_changes', 'qa_review_conclusions_batch', 'qa_review_conclusion', 'prepare_control_conclusion']);
+const CRITICAL_TOOL_NAMES = new Set(['propose_control_changes', 'prepare_control_conclusion', 'draft_controls', 'find_evidence']);
 /** The most recent this many `Content` entries are never touched by compaction, regardless of size — "current execution state" per FR-6.4. */
 const PRESERVE_RECENT_ENTRIES = 6;
+/** A soft-limit pass (cost control, not an emergency) is far gentler than a real overflow pass: it keeps this many recent entries intact and only stubs genuinely huge older results, so the agent never loses what it just read. */
+const SOFT_PRESERVE_RECENT_ENTRIES = 40;
+const SOFT_COMPACT_THRESHOLD_CHARS = 8000;
 
 /** Rough token estimate (chars / 4) for the whole history — used right after a compaction pass, before the next real model call reports an authoritative `promptTokenCount`. */
 function estimateTokens(history: Content[]): number {
@@ -67,21 +72,28 @@ function contextStatusFor(percentUsed: number, thresholdPercent: number): Contex
 }
 
 export interface RoleAgentOptions {
-	/** Stable id for this agent instance (e.g. "writer-1", "evidence-reader") — used only for diagnostics/logging here; the swarm layer tags bus/UI events with it separately. */
+	/** Stable id for this agent instance (e.g. "chat", "worker-1241") — used for diagnostics/logging. */
 	agentId: string;
 	tools: AgentTool[];
 	systemPrompt: string;
 	/** This agent's own scoped memory — see `ToolContext.memory`. */
 	memory: AgentMemoryStore;
+	/** The chat session's draft store, shared with its workers. A private one is created when omitted. */
+	drafts?: DraftStore;
+	/** A per-control worker: no plan is required (the runner shows progress), and Burn Mode applies to its quality-sensitive tool calls (drafting, QA) rather than to plan steps. */
+	planless?: boolean;
+	/** The chat agent's drafting runner — see `draft_controls`. */
+	drafting?: DraftingService | null;
+	/** The user's own instructions for one control in this task — see `ToolContext.itemInstructions`. */
+	itemInstructions?: (controlNumber: string) => string;
 }
 
 /**
- * The tool-using agentic loop, generalized from what used to be the chat-only `ChatAgent` so it can
- * run as any role in the agent swarm (an evidence/standards reader, a control writer, …), each with
- * its own tool subset, system prompt and scoped memory — not just the one interactive chat. Holds
- * the conversation across turns; each `run` drives the model ⇄ tools loop until the model stops
- * calling tools (objective achieved), asks the user a question, is stopped, or hits the iteration
- * cap. Behavior is otherwise unchanged from the original `ChatAgent` loop.
+ * The tool-using agentic loop behind both the chat agent and the per-control workers, each with its
+ * own tool set and system prompt. Holds the conversation across turns; each `run` drives the
+ * model ⇄ tools loop until the model stops calling tools, a terminal tool ends it (ask_user,
+ * finish_control), it is stopped, or it hits the iteration cap. Independent parallel-safe tool
+ * calls from one model turn run concurrently.
  *
  * No step here ever triggers an extra model call purely to summarize what a previous step did —
  * `update_plan` is pure bookkeeping (no model call of its own; see tools/plan.ts), and the "FINISH
@@ -95,10 +107,14 @@ export class RoleAgent {
 	private toolsByName: Map<string, AgentTool>;
 	private systemPrompt: string;
 	private memory: AgentMemoryStore;
-	/** When set, `propose_control_changes` only accepts these controls, and every conclusion/rating change must have gone through `prepare_control_conclusion` and QA first — see `ToolContext.scopeControls`. */
+	/** When set, drafting and proposing are limited to these controls — see `ToolContext.scopeControls`. */
 	private scopeControls: string[] | null = null;
-	/** `"<controlNumber>:<stage>"` pairs drafted via `prepare_control_conclusion` this run — reset per run. */
-	private drafted = new Set<string>();
+	/** Everything retrieved in the current task, under short ids — fresh per task (see `startNewTask`/`reset`). */
+	private ledger = new EvidenceLedger();
+	private drafts: DraftStore;
+	private planless: boolean;
+	private drafting: DraftingService | null;
+	private itemInstructions: (controlNumber: string) => string;
 	private history: Content[] = [];
 	private plan: AgentPlan | null = null;
 	private controls: ControlStore;
@@ -106,10 +122,6 @@ export class RoleAgent {
 	private stopped = false;
 	private running = false;
 	private toolCallId = 0;
-	/** Whether this run has looked at any current evidence/interview notes — reset per run; see `ToolContext.hasCurrentEvidence`. */
-	private evidenceGathered = false;
-	/** `"<controlNumber>:<stage>"` pairs that passed `qa_review_conclusion` this run — reset per run; see `ToolContext.hasQaReview`. */
-	private qaPassed = new Set<string>();
 	/** Every model call's usage this chat session, across every run — only cleared by `reset()` (a new chat), never by a single `run()`, so the session total in the UI stays meaningful across follow-up messages. */
 	private sessionUsage: StepUsage[] = [];
 	/** Incremented once per loop iteration across every run in this chat session (not reset per `run()`) — gives `lastCompactionStep` a meaningful, monotonic number to report. */
@@ -127,6 +139,21 @@ export class RoleAgent {
 		this.systemPrompt = options.systemPrompt;
 		this.memory = options.memory;
 		this.controls = new ControlStore(plugin);
+		this.drafts = options.drafts ?? new DraftStore();
+		this.planless = options.planless ?? false;
+		this.drafting = options.drafting ?? null;
+		this.itemInstructions = options.itemInstructions ?? (() => '');
+	}
+
+	/** The text the last run ended with (its final answer, or `finish_control`'s summary). */
+	get finalText(): string {
+		return this.lastFinalText;
+	}
+
+	/** Records an exchange that happened outside this agent's own loop (e.g. a drafting-queue run), so a follow-up message has that context. */
+	appendExchange(userText: string, modelText: string): void {
+		if (this.running) return;
+		this.history.push({ role: 'user', parts: [{ text: userText }] }, { role: 'model', parts: [{ text: modelText }] });
 	}
 
 	get isRunning(): boolean {
@@ -164,6 +191,7 @@ export class RoleAgent {
 		this.plan = null;
 		this.steering = [];
 		this.controls.resetSnapshots();
+		this.ledger = new EvidenceLedger();
 	}
 
 	/** Forgets the conversation and plan. */
@@ -172,6 +200,7 @@ export class RoleAgent {
 		this.plan = null;
 		this.steering = [];
 		this.controls.resetSnapshots();
+		this.ledger = new EvidenceLedger();
 		this.sessionUsage = [];
 		this.totalSteps = 0;
 		this.lastCompactionAt = null;
@@ -197,15 +226,20 @@ export class RoleAgent {
 		this.running = true;
 		this.stopped = false;
 		this.plan = null;
-		this.evidenceGathered = false;
-		this.qaPassed.clear();
-		this.drafted.clear();
-		this.compactForContext();
+		// The evidence ledger and the draft store deliberately persist across messages in one conversation (reset in
+		// startNewTask/reset): a follow-up like "propose the rest" must not force re-reading or re-drafting what is done.
+		const softLimit = this.plugin.settings.softContextLimitTokens;
+		if (softLimit > 0 && estimateTokens(this.history) > softLimit) this.compactForContext(true);
 		this.controls.resetSnapshots();
 		this.history.push({ role: 'user', parts: [{ text: userText }] });
 
-		/** Recomputed once per model turn, just before calling it — see `currentTurnModel`. */
+		/** Recomputed once per model turn, just before calling it — whether the agent's OWN turn runs on the boosted model. */
 		let burnActiveThisTurn = false;
+		/** Whether tools' own quality-sensitive calls (drafting, QA) use the boosted model: the current plan step's burn flag, or — for a planless worker — Burn Mode itself. */
+		const toolBurn = (): boolean => {
+			if (this.plugin.settings.boostedModel.trim() === '' || !isBurnModeEnabled()) return false;
+			return this.planless || burnActiveThisTurn;
+		};
 		/** Mirrors the `currentStep` computed at the top of each loop iteration — tools call `ctx.recordUsage` for their OWN model calls (e.g. `prepare_control_conclusion`), attributed to whatever step is current at that moment, same as the agent's own turns. */
 		let currentStepId = '_setup';
 		/** Every model call's usage for this one run — reset per `run()` call (unlike `sessionUsage`), so "this run" totals in the UI only ever cover the task just launched. */
@@ -303,20 +337,20 @@ export class RoleAgent {
 				this.plan = plan;
 				host.emit({ type: 'plan', plan });
 			},
-			hasCurrentEvidence: () => this.evidenceGathered,
-			markCurrentEvidence: () => { this.evidenceGathered = true; },
-			hasQaReview: (controlNumber, stage) => this.qaPassed.has(`${controlNumber}:${stage}`),
-			markQaReview: (controlNumber, stage) => { this.qaPassed.add(`${controlNumber}:${stage}`); },
-			hasDraft: (controlNumber, stage) => this.drafted.has(`${controlNumber}:${stage}`),
-			markDraft: (controlNumber, stage) => { this.drafted.add(`${controlNumber}:${stage}`); },
-			isBurnActive: () => burnActiveThisTurn,
-			recordUsage: (meta) => recordUsage(burnActiveThisTurn ? 'boosted' : 'base', meta),
+			ledger: this.ledger,
+			drafts: this.drafts,
+			itemInstructions: (n) => this.itemInstructions(n),
+			drafting: this.drafting,
+			isBurnActive: toolBurn,
+			recordUsage: (meta) => recordUsage(toolBurn() ? 'boosted' : 'base', meta),
 			callWithRecovery: withRecovery,
 		};
 		const declarations = this.tools.map((t) => t.declaration);
 		const systemPrompt = this.systemPrompt;
 		let nudges = 0;
 		let planEnforced = false;
+		/** Context size right after the last soft-limit compaction (0 before any). */
+		let softBaseline = 0;
 
 		try {
 			const unlimited = this.plugin.settings.disableAgentStepLimit;
@@ -331,8 +365,13 @@ export class RoleAgent {
 
 				// Context compaction (FR-6.4): triggered by the status computed from the LAST known token
 				// count, before spending another model call — never interrupts the user, just a passive note.
-				if (contextState.status === 'compaction_required' || (this.plugin.settings.softContextLimitTokens > 0 && contextState.tokens > this.plugin.settings.softContextLimitTokens)) {
-					const { before, after, duplicatesRemoved, elided } = this.compactForContext();
+				// Soft limit (cost control): fires once past the limit, then again only after the context has grown by
+				// half the limit — compacting on every turn would keep stubbing out what the agent just read.
+				const soft = this.plugin.settings.softContextLimitTokens;
+				const softDue = soft > 0 && contextState.tokens > Math.max(soft, softBaseline + soft / 2);
+				if (contextState.status === 'compaction_required' || softDue) {
+					const { before, after, duplicatesRemoved, elided } = this.compactForContext(contextState.status !== 'compaction_required');
+					if (softDue) softBaseline = after;
 					if (duplicatesRemoved + elided > 0) {
 						this.lastCompactionAt = new Date().toISOString();
 						this.lastCompactionStep = this.totalSteps;
@@ -344,8 +383,10 @@ export class RoleAgent {
 				const currentStep = this.openPlanSteps().find((s) => s.status === 'in_progress');
 				currentStepId = currentStep?.id ?? '_setup';
 				const boostedModel = this.plugin.settings.boostedModel.trim();
-				burnActiveThisTurn = isBurnModeEnabled() && !!currentStep?.burn && boostedModel !== '';
-				const response = await withRecovery(() => this.plugin.geminiGenerate.agentStep(this.history, systemPrompt, declarations, burnActiveThisTurn ? boostedModel : undefined));
+				burnActiveThisTurn = !this.planless && isBurnModeEnabled() && !!currentStep?.burn && boostedModel !== '';
+				// Routing turns (picking the next tool) think at the configured level; a Burn Mode turn gets the model's full default.
+				const thinkingLevel = burnActiveThisTurn ? undefined : this.plugin.settings.agentThinkingLevel;
+				const response = await withRecovery(() => this.plugin.geminiGenerate.agentStep(this.history, systemPrompt, declarations, burnActiveThisTurn ? boostedModel : undefined, thinkingLevel));
 				const content = response.candidates?.[0]?.content;
 				if (!content?.parts?.length) {
 					throw new Error(response.promptFeedback?.blockReason ? `The model blocked the request (${response.promptFeedback.blockReason}).` : 'The model returned an empty response.');
@@ -360,7 +401,7 @@ export class RoleAgent {
 
 				if (calls.length === 0) {
 					const open = this.openPlanSteps();
-					if (open.length > 0 && nudges < MAX_PLAN_NUDGES && !this.stopped) {
+					if (!this.planless && open.length > 0 && nudges < MAX_PLAN_NUDGES && !this.stopped) {
 						nudges++;
 						this.history.push({
 							role: 'user',
@@ -377,7 +418,7 @@ export class RoleAgent {
 				if (text) host.emit({ type: 'note', text });
 
 				// The user watches the plan, so the first tool use of a run must be update_plan: bounce anything else once.
-				if (this.plan === null && !planEnforced && !calls.some((c) => c.name === 'update_plan')) {
+				if (!this.planless && this.plan === null && !planEnforced && !calls.some((c) => c.name === 'update_plan') && this.toolsByName.has('update_plan')) {
 					planEnforced = true;
 					this.history.push({
 						role: 'user',
@@ -386,15 +427,12 @@ export class RoleAgent {
 					continue;
 				}
 
-				const responseParts: Part[] = [];
-				let askedQuestion: string | null = null;
-				for (const call of calls) {
+				const runCall = async (call: (typeof calls)[number]): Promise<{ name: string; result: ToolResult }> => {
 					const name = call.name ?? '';
 					const args = call.args ?? {};
 					const tool = this.toolsByName.get(name);
 					const id = ++this.toolCallId;
-					host.emit({ type: 'tool_start', id, name, label: tool ? tool.label(args) : `Unknown tool ${name}`, burn: burnActiveThisTurn });
-
+					host.emit({ type: 'tool_start', id, name, label: tool ? tool.label(args) : `Unknown tool ${name}`, burn: toolBurn() });
 					let result: ToolResult;
 					if (!tool) {
 						result = { ok: false, output: { error: `Unknown tool "${name}".` }, summary: `Unknown tool ${name}` };
@@ -402,6 +440,7 @@ export class RoleAgent {
 						try {
 							result = await tool.run(args, ctx);
 						} catch (e) {
+							if (e instanceof StoppedDuringRecovery) throw e;
 							console.error(`[Auditor] (${this.agentId}) tool failed`, name, e);
 							result = { ok: false, output: { error: errorMessage(e) }, summary: `Failed: ${errorMessage(e)}` };
 						}
@@ -409,14 +448,36 @@ export class RoleAgent {
 					host.emit({ type: 'tool_end', id, ok: result.ok !== false, summary: result.summary });
 					this.recentActivity.push(result.summary);
 					if (this.recentActivity.length > 5) this.recentActivity.shift();
-					if (result.terminal && typeof result.output.question === 'string') askedQuestion = result.output.question;
-					responseParts.push({ functionResponse: { id: call.id, name, response: result.output } });
-				}
-				this.history.push({ role: 'user', parts: responseParts });
+					return { name, result };
+				};
 
-				if (askedQuestion !== null) {
-					this.history.push({ role: 'model', parts: [{ text: askedQuestion }] });
-					host.emit({ type: 'final', text: askedQuestion, askedUser: true, burn: burnActiveThisTurn });
+				// Consecutive parallel-safe calls from this turn (searches, reads, drafting) run together; anything that
+				// asks the user or writes runs on its own, in order. Responses keep the order the model asked in.
+				const results: { name: string; result: ToolResult }[] = [];
+				for (let i = 0; i < calls.length;) {
+					const isParallel = (c: (typeof calls)[number]) => this.toolsByName.get(c.name ?? '')?.parallelSafe === true;
+					if (isParallel(calls[i]!)) {
+						let j = i;
+						while (j < calls.length && isParallel(calls[j]!)) j++;
+						results.push(...await Promise.all(calls.slice(i, j).map(runCall)));
+						i = j;
+					} else {
+						results.push(await runCall(calls[i]!));
+						i++;
+					}
+				}
+				this.history.push({
+					role: 'user',
+					parts: results.map(({ name, result }, i) => ({ functionResponse: { id: calls[i]!.id, name, response: result.output } })),
+				});
+
+				const terminal = results.find(({ result }) => result.terminal);
+				if (terminal) {
+					const question = typeof terminal.result.output.question === 'string' ? terminal.result.output.question : null;
+					const text = question ?? (typeof terminal.result.output.summary === 'string' ? terminal.result.output.summary : terminal.result.summary);
+					this.history.push({ role: 'model', parts: [{ text }] });
+					this.lastFinalText = text;
+					host.emit({ type: 'final', text, askedUser: question !== null, burn: burnActiveThisTurn });
 					return;
 				}
 
@@ -477,9 +538,11 @@ export class RoleAgent {
 	 * result (accepted/rejected decisions, QA findings, unresolved issues, source references) —
 	 * never both the first-seen-wins dedup nor the size-based elision touch those.
 	 */
-	private compactForContext(): { before: number; after: number; duplicatesRemoved: number; elided: number } {
+	private compactForContext(soft = false): { before: number; after: number; duplicatesRemoved: number; elided: number } {
 		const before = estimateTokens(this.history);
 		const total = this.history.length;
+		const preserveRecent = soft ? SOFT_PRESERVE_RECENT_ENTRIES : PRESERVE_RECENT_ENTRIES;
+		const thresholdChars = soft ? SOFT_COMPACT_THRESHOLD_CHARS : COMPACT_THRESHOLD_CHARS;
 
 		// Find the LAST index of each critical tool's functionResponse, so only that occurrence is protected.
 		const lastCriticalIndex = new Map<string, number>();
@@ -496,18 +559,19 @@ export class RoleAgent {
 		let elided = 0;
 		const seenResponseJson = new Set<string>();
 		this.history.forEach((content, i) => {
-			if (i >= total - PRESERVE_RECENT_ENTRIES || protectedIndices.has(i)) return;
+			if (i >= total - preserveRecent || protectedIndices.has(i)) return;
 			for (const part of content.parts ?? []) {
 				const fr = part.functionResponse;
 				if (!fr) continue;
 				const json = JSON.stringify(fr.response ?? {});
+				if (json.includes('elided —')) continue; // already a stub — don't re-count it as a "duplicate" on every pass
 				if (seenResponseJson.has(json)) {
 					fr.response = { output: '[Duplicate of an earlier identical result, elided — call the tool again if you need it restated.]' };
 					duplicatesRemoved++;
 					continue;
 				}
 				seenResponseJson.add(json);
-				if (json.length > COMPACT_THRESHOLD_CHARS) {
+				if (json.length > thresholdChars) {
 					fr.response = { output: '[Large result from an earlier turn elided — call the tool again if you need it.]' };
 					elided++;
 				}

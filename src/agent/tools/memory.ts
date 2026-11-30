@@ -46,6 +46,7 @@ export const rememberFactTool: AgentTool = {
 };
 
 export const recallMemoryTool: AgentTool = {
+	parallelSafe: true,
 	declaration: {
 		name: 'recall_memory',
 		description:

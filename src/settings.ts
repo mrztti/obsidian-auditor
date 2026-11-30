@@ -101,7 +101,11 @@ export type MemoryCategory =
 	| 'acceptedDecision'
 	| 'acceptedConclusion'
 	| 'thematicEvidenceMap'
-	| 'topicDocumentMap';
+	| 'topicDocumentMap'
+	/** A general writing lesson distilled from a reviewer's rejection comment or hand edit — injected into every drafting/QA call it is relevant to. Plugin-written only. */
+	| 'writingLesson'
+	/** Feedback about ONE specific control (a rejection reason, a note on approval) — injected whenever that exact control is redrafted. Plugin-written only. */
+	| 'controlFeedback';
 
 /**
  * One durable fact the agent can carry across chat sessions without re-deriving or re-researching
@@ -128,14 +132,35 @@ export interface AgentMemoryItem {
 	/** ISO date after which this item should no longer be surfaced — absent means it does not expire. */
 	retentionUntil?: string;
 	/**
-	 * Which swarm agent this item belongs to — absent for the single interactive chat agent's
-	 * memory (today's behavior, unchanged) and for plugin-stamped categories that are always
-	 * shared (`acceptedDecision`/`acceptedConclusion`/`writingStyleProfileRef`). A specialist
-	 * swarm agent (an evidence/standards reader, a writer) only ever sees its own `agentId`'s items
-	 * via `AgentMemoryStore`, so e.g. two writers' `topicDocumentMap` notes don't bleed into each other.
+	 * Legacy: which (now retired) swarm agent wrote this item. Items with an `agentId` are never
+	 * surfaced to the chat agent or its workers, which share the items without one.
 	 */
 	agentId?: string;
+	/** `writingLesson`/`controlFeedback` only: which stage the item concerns. */
+	stage?: 'stage1' | 'stage2' | 'both';
+	/** `controlFeedback` only: the control it is about (exact-match retrieval, no similarity search). */
+	controlNumber?: string;
+	/** `writingLesson` only: hash of the writing context (rules, prohibited wording, rating definitions) it was learned under — a lesson from older rules is flagged as such when injected. */
+	rulesHash?: string;
+	/** `writingLesson` only: how many separate reviewer signals produced this same lesson. */
+	seen?: number;
+	/** `writingLesson` only: false = switched off by the user in settings (kept, never injected). */
+	active?: boolean;
+	/** `writingLesson` only: 'all' = applies to every conclusion (always injected, within the token budget); 'similar' = only to controls on a similar topic (injected above the relevance threshold). */
+	lessonScope?: 'all' | 'similar';
+	/** `writingLesson`/`controlFeedback` only: which reviewer signal produced it. */
+	source?: 'rejection' | 'edit' | 'approval-note';
 }
+
+/** What each rating code means in THIS engagement's house practice — a user parameter sent to every drafting/QA call, never hardcoded in a prompt. */
+export type RatingDefinitions = Record<'C' | 'C*' | 'NC' | '-', string>;
+
+export const DEFAULT_RATING_DEFINITIONS: RatingDefinitions = {
+	'C': 'Conform: the requirement is fully met, no issues.',
+	'C*': 'Conform with observation: the requirement is met, with a minor observation.',
+	'NC': 'Non-conform: the requirement is not met; a recommendation is required.',
+	'-': 'Not applicable.',
+};
 
 export interface AuditorSettings {
 	/** Gemini API key, stored in plain text in data.json (same as every other plugin holding an API key). */
@@ -188,6 +213,18 @@ export interface AuditorSettings {
 	defaultWritingRules: string;
 	/** Default writing rules pre-filled in the Stage 2 evidence tab's "Writing rules" step. */
 	defaultStage2WritingRules: string;
+	/** What each rating code means — see `RatingDefinitions`. */
+	ratingDefinitions: RatingDefinitions;
+	/** How many times a draft that fails QA is repaired (QA's corrected text re-checked) inside one drafting call before it is handed back as "QA failed". */
+	qaRepairAttempts: number;
+	/** How many controls the drafting queue works on at the same time — each in its own isolated agent context. */
+	workerConcurrency: number;
+	/** Thinking level for the agent's own routing turns (choosing the next tool). Drafting and QA always think at full depth. */
+	agentThinkingLevel: 'low' | 'high';
+	/** Minimum similarity (0–100) a topic-specific writing lesson needs to a control to be injected into its drafting/QA calls (lessons that apply to every conclusion are always injected). */
+	lessonMinRelevance: number;
+	/** Upper bound on the tokens of writing lessons injected into one drafting/QA call — the most relevant lessons are kept first. */
+	lessonBudgetTokens: number;
 	/** Ceiling on Gemini embedding requests per second during indexing, shared across all three stores. */
 	maxRequestsPerSecond: number;
 	/** When enabled, indexing starts at a slow request rate and ramps up to the ceiling over ~30s instead of starting at full speed. */
@@ -211,24 +248,13 @@ export interface AuditorSettings {
 	persistentMemoryMaxItems: number;
 	/** Cap on how many entries the research/evidence cache (`src/agent/researchCache.ts`) may hold before the oldest are evicted. */
 	evidenceCacheMaxEntries: number;
-	/** When true, the chat/swarm agent never pauses for its routine 30-step checkpoint and the 300-step hard stop is lifted — it runs until it finishes or the user clicks Stop. */
+	/** When true, the chat agent never pauses for its routine 30-step checkpoint and the 300-step hard stop is lifted — it runs until it finishes or the user clicks Stop. */
 	disableAgentStepLimit: boolean;
 	/** Control numbers currently in the Reviewer view's review set — persisted so the set survives a reload. */
 	reviewerControlNumbers: string[];
 	/** Durable facts the agent carries across chat sessions — see `AgentMemoryItem`. Not meant to be hand-edited; use the "Clear agent memory" action in this settings tab, or the agent's own remember_fact/recall_memory tools. */
 	agentMemory: AgentMemoryItem[];
 
-	// ─── Rapid Fire batch cost controls (FR-8.8) ───────────────────────────
-	/** A Rapid Fire batch pauses (never cancels/discards) once its running cost crosses this many USD — 0 disables the limit. */
-	rapidFireMaxBatchCostUsd: number;
-	/** A topic batch is split further during Phase 1 if its estimated context would exceed this many tokens. */
-	rapidFireMaxTokensPerTopicBatch: number;
-	/** Upper bound on how many controls are drafted/QA'd in a single model call (Phase 3/4). */
-	rapidFireMaxControlsPerModelCall: number;
-	/** A Rapid Fire batch pauses once boosted-model spend (escalated controls) crosses this many USD — 0 disables the limit. */
-	rapidFireBoostedEscalationBudgetUsd: number;
-	/** Ceiling on Gemini GENERATION requests per second from the Rapid Fire engine — unlike the chat agent (naturally paced by the user reading/typing between turns), Rapid Fire can fire many drafting/QA calls back to back with nothing pacing them, so this exists specifically to avoid bursting past the provider's rate limit. */
-	rapidFireMaxRequestsPerSecond: number;
 
 	/** The single configured bidirectional Excel link — see `ExcelLinkConfig`. */
 	excelLink: ExcelLinkConfig;
@@ -341,6 +367,12 @@ export const DEFAULT_SETTINGS: AuditorSettings = {
 	chunkWords: 300,
 	defaultWritingRules: DEFAULT_WRITING_RULES,
 	defaultStage2WritingRules: DEFAULT_STAGE2_WRITING_RULES,
+	ratingDefinitions: { ...DEFAULT_RATING_DEFINITIONS },
+	qaRepairAttempts: 1,
+	workerConcurrency: 3,
+	agentThinkingLevel: 'low',
+	lessonMinRelevance: 55,
+	lessonBudgetTokens: 1500,
 	maxRequestsPerSecond: 5,
 	gradualRampUp: true,
 	maxConcurrentIndexing: 10,
@@ -348,7 +380,7 @@ export const DEFAULT_SETTINGS: AuditorSettings = {
 	// Gemini 3.6 Flash's documented context window is ~1M tokens; conservative defaults leave headroom.
 	baseModelMaxContextTokens: 1_000_000,
 	compactionThresholdPercent: 80,
-	softContextLimitTokens: 40_000,
+	softContextLimitTokens: 120_000,
 	reservedOutputTokens: 8_000,
 	reservedSystemToolTokens: 4_000,
 	persistentMemoryMaxItems: 200,
@@ -356,13 +388,6 @@ export const DEFAULT_SETTINGS: AuditorSettings = {
 	disableAgentStepLimit: false,
 	reviewerControlNumbers: [],
 	agentMemory: [],
-	rapidFireMaxBatchCostUsd: 0,
-	rapidFireMaxTokensPerTopicBatch: 60_000,
-	rapidFireMaxControlsPerModelCall: 8,
-	rapidFireBoostedEscalationBudgetUsd: 0,
-	// Conservative default (1 generation call every 2s = 30/min) — comfortably under typical free-tier
-	// Gemini RPM limits; raise it in settings if your quota allows faster throughput.
-	rapidFireMaxRequestsPerSecond: 0.5,
 	excelLink: { ...EMPTY_EXCEL_LINK },
 	excelSyncRecords: {},
 };
@@ -640,6 +665,8 @@ export class AuditorSettingTab extends PluginSettingTab {
 				text.inputEl.addClass('auditor-rules-textarea');
 			});
 
+		this.renderRatingDefinitions(containerEl);
+
 		new Setting(containerEl)
 			.setName('Max requests per second')
 			.setDesc('Ceiling on Gemini embedding requests per second during indexing, shared across all three stores.')
@@ -699,82 +726,11 @@ export class AuditorSettingTab extends PluginSettingTab {
 					}),
 			);
 
+		new Setting(containerEl).setName('Drafting agent').setHeading();
+		this.renderAgentSettings(containerEl);
+
 		new Setting(containerEl).setName('Context & memory').setHeading();
 		this.renderContextSettings(containerEl);
-
-		// eslint-disable-next-line obsidianmd/ui/sentence-case -- "Rapid Fire" is the feature's own name
-		new Setting(containerEl).setName('Rapid Fire cost controls').setHeading();
-		containerEl.createEl('p', {
-			cls: 'auditor-field-description',
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- "Rapid Fire" is the feature's own name
-			text: 'Limits a running Rapid Fire batch pauses at (never cancels or discards) rather than enforces up front. 0 disables a limit.',
-		});
-		new Setting(containerEl)
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- "USD" is a literal currency code
-			.setName('Max batch cost (USD)')
-			.addText((text) => {
-				text.inputEl.type = 'number';
-				text.inputEl.min = '0';
-				text.inputEl.step = '0.5';
-				text.setValue(String(this.plugin.settings.rapidFireMaxBatchCostUsd)).onChange(async (value) => {
-					const parsed = Number.parseFloat(value);
-					this.plugin.settings.rapidFireMaxBatchCostUsd = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
-					await this.plugin.saveSettings();
-				});
-			});
-		new Setting(containerEl)
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- "USD" is a literal currency code
-			.setName('Max boosted-model escalation spend (USD)')
-			.addText((text) => {
-				text.inputEl.type = 'number';
-				text.inputEl.min = '0';
-				text.inputEl.step = '0.5';
-				text.setValue(String(this.plugin.settings.rapidFireBoostedEscalationBudgetUsd)).onChange(async (value) => {
-					const parsed = Number.parseFloat(value);
-					this.plugin.settings.rapidFireBoostedEscalationBudgetUsd = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
-					await this.plugin.saveSettings();
-				});
-			});
-		new Setting(containerEl)
-			.setName('Max tokens per topic batch')
-			.addText((text) => {
-				text.inputEl.type = 'number';
-				text.inputEl.min = '1000';
-				text.inputEl.step = '1000';
-				text.setValue(String(this.plugin.settings.rapidFireMaxTokensPerTopicBatch)).onChange(async (value) => {
-					const parsed = Number.parseInt(value, 10);
-					this.plugin.settings.rapidFireMaxTokensPerTopicBatch = Number.isFinite(parsed) ? Math.max(1000, parsed) : this.plugin.settings.rapidFireMaxTokensPerTopicBatch;
-					await this.plugin.saveSettings();
-				});
-			});
-		new Setting(containerEl)
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- "QA" is a literal acronym
-			.setName('Max controls per drafting/QA call')
-			.addText((text) => {
-				text.inputEl.type = 'number';
-				text.inputEl.min = '1';
-				text.inputEl.step = '1';
-				text.setValue(String(this.plugin.settings.rapidFireMaxControlsPerModelCall)).onChange(async (value) => {
-					const parsed = Number.parseInt(value, 10);
-					this.plugin.settings.rapidFireMaxControlsPerModelCall = Number.isFinite(parsed) ? Math.max(1, parsed) : this.plugin.settings.rapidFireMaxControlsPerModelCall;
-					await this.plugin.saveSettings();
-				});
-			});
-		new Setting(containerEl)
-			.setName('Max generation requests per second')
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- "Rapid Fire" is the feature's own name
-			.setDesc('Paces the Rapid Fire engine\'s own drafting/QA/classification calls so a large batch never bursts past your Gemini rate limit — unlike the chat agent, which is naturally paced by you reading/typing between turns.')
-			.addText((text) => {
-				text.inputEl.type = 'number';
-				text.inputEl.min = '0.1';
-				text.inputEl.step = '0.1';
-				text.setValue(String(this.plugin.settings.rapidFireMaxRequestsPerSecond)).onChange(async (value) => {
-					const parsed = Number.parseFloat(value);
-					this.plugin.settings.rapidFireMaxRequestsPerSecond = Number.isFinite(parsed) && parsed > 0 ? parsed : this.plugin.settings.rapidFireMaxRequestsPerSecond;
-					this.plugin.rapidFireRateLimiter.updateConfig(this.plugin.settings.rapidFireMaxRequestsPerSecond, false);
-					await this.plugin.saveSettings();
-				});
-			});
 	}
 
 	/**
@@ -858,6 +814,82 @@ export class AuditorSettingTab extends PluginSettingTab {
 	 * persistent memory (FR-6.3) — memory items are otherwise only written by the plugin/agent
 	 * itself, never hand-edited, so "clear" rather than per-item editing is the right control here.
 	 */
+	/** What each rating code means — sent to every drafting and QA call alongside the writing rules. */
+	private renderRatingDefinitions(containerEl: HTMLElement): void {
+		containerEl.createEl('p', {
+			cls: 'auditor-field-description',
+			// eslint-disable-next-line obsidianmd/ui/sentence-case -- "QA" is a literal acronym
+			text: 'Rating definitions: what each rating means in your house practice. Sent with the writing rules to every drafting and QA call.',
+		});
+		const defs = this.plugin.settings.ratingDefinitions;
+		for (const code of ['C', 'C*', 'NC', '-'] as const) {
+			new Setting(containerEl)
+				.setName(`Rating "${code}"`)
+				.addText((text) =>
+					text
+						.setValue(defs[code])
+						.onChange(async (value) => {
+							defs[code] = value.trim() || DEFAULT_RATING_DEFINITIONS[code];
+							await this.plugin.saveSettings();
+						}),
+				);
+		}
+	}
+
+	/** Drafting-agent behaviour: parallel workers, QA repair, routing-turn thinking, and how learned writing lessons are injected. */
+	private renderAgentSettings(containerEl: HTMLElement): void {
+		this.renderIntField(containerEl, 'Controls drafted in parallel', 'workerConcurrency', 1, 1, 10);
+		this.renderIntField(containerEl, 'QA repair attempts per draft', 'qaRepairAttempts', 1, 0, 5);
+		new Setting(containerEl)
+			.setName('Agent routing thinking level')
+			// eslint-disable-next-line obsidianmd/ui/sentence-case -- "QA" is a literal acronym
+			.setDesc('How hard the agent thinks when choosing its next step. Drafting and QA always think at full depth.')
+			.addDropdown((dd) =>
+				dd
+					.addOption('low', 'Low (cheaper, faster)')
+					.addOption('high', 'High')
+					.setValue(this.plugin.settings.agentThinkingLevel)
+					.onChange(async (value) => {
+						this.plugin.settings.agentThinkingLevel = value === 'high' ? 'high' : 'low';
+						await this.plugin.saveSettings();
+					}),
+			);
+		this.renderIntField(containerEl, 'Lesson relevance threshold (0–100)', 'lessonMinRelevance', 1, 0, 100);
+		this.renderIntField(containerEl, 'Lesson token budget per call', 'lessonBudgetTokens', 100, 0);
+		this.renderLessons(containerEl);
+	}
+
+	/** Every writing lesson learned from reviews: switch each on/off or delete it. */
+	private renderLessons(containerEl: HTMLElement): void {
+		const lessons = this.plugin.settings.agentMemory.filter((m) => m.category === 'writingLesson' && !m.supersededBy);
+		new Setting(containerEl)
+			.setName('Writing lessons')
+			.setDesc(lessons.length === 0
+				? 'None yet. Lessons are learned from your rejection comments and from edits you make in the review card.'
+				: `${lessons.length} lesson${lessons.length === 1 ? '' : 's'} learned from your reviews. Active lessons are sent to every relevant drafting and QA call.`);
+		const list = containerEl.createDiv('auditor-lessons-list');
+		for (const lesson of lessons) {
+			const row = new Setting(list)
+				.setName(lesson.content)
+				.setDesc(`${lesson.stage === 'stage1' ? 'Stage 1' : lesson.stage === 'stage2' ? 'Stage 2' : 'Both stages'} · from ${lesson.source ?? 'review'} · seen ${lesson.seen ?? 1}×${lesson.rulesHash && lesson.rulesHash !== this.plugin.currentRulesHash() ? ' · learned under earlier writing rules' : ''}`);
+			row.addToggle((toggle) =>
+				toggle.setValue(lesson.active !== false).onChange(async (value) => {
+					lesson.active = value;
+					await this.plugin.saveSettings();
+					await this.plugin.saveAgentMemoryFile();
+				}),
+			);
+			row.addExtraButton((btn) =>
+				btn.setIcon('trash').setTooltip('Delete lesson').onClick(async () => {
+					this.plugin.settings.agentMemory = this.plugin.settings.agentMemory.filter((m) => m.id !== lesson.id);
+					await this.plugin.saveSettings();
+					await this.plugin.saveAgentMemoryFile();
+					this.display();
+				}),
+			);
+		}
+	}
+
 	private renderContextSettings(containerEl: HTMLElement): void {
 		this.renderIntField(containerEl, 'Base model max context tokens', 'baseModelMaxContextTokens', 1000);
 		this.renderIntField(containerEl, 'Compaction threshold (%)', 'compactionThresholdPercent', 1, 1, 100);
@@ -869,6 +901,7 @@ export class AuditorSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Disable agent step limit')
+			// eslint-disable-next-line obsidianmd/ui/sentence-case -- "Stop" is the literal button label
 			.setDesc('Stops the agent pausing for a checkpoint every 30 steps and lifts the 300-step hard stop. It then runs until it finishes or you select Stop, so a runaway loop can use a lot of tokens.')
 			.addToggle((toggle) =>
 				toggle.setValue(this.plugin.settings.disableAgentStepLimit).onChange(async (value) => {
@@ -888,6 +921,7 @@ export class AuditorSettingTab extends PluginSettingTab {
 					.onClick(async () => {
 						this.plugin.settings.agentMemory = [];
 						await this.plugin.saveSettings();
+						await this.plugin.saveAgentMemoryFile(); // the file is the authoritative copy — clearing only data.json left it all to be reloaded
 						this.display();
 					}),
 			);
@@ -897,7 +931,8 @@ export class AuditorSettingTab extends PluginSettingTab {
 	private renderIntField(
 		containerEl: HTMLElement,
 		name: string,
-		key: 'baseModelMaxContextTokens' | 'compactionThresholdPercent' | 'softContextLimitTokens' | 'reservedOutputTokens' | 'reservedSystemToolTokens' | 'persistentMemoryMaxItems' | 'evidenceCacheMaxEntries',
+		key: 'baseModelMaxContextTokens' | 'compactionThresholdPercent' | 'softContextLimitTokens' | 'reservedOutputTokens' | 'reservedSystemToolTokens' | 'persistentMemoryMaxItems' | 'evidenceCacheMaxEntries'
+			| 'workerConcurrency' | 'qaRepairAttempts' | 'lessonMinRelevance' | 'lessonBudgetTokens',
 		step: number,
 		min = 0,
 		max = Number.MAX_SAFE_INTEGER,

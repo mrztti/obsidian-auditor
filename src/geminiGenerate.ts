@@ -1,5 +1,7 @@
 import {
+	ApiError,
 	GoogleGenAI,
+	ThinkingLevel,
 	Type,
 	type Content,
 	type FunctionDeclaration,
@@ -7,7 +9,56 @@ import {
 	type Schema,
 } from '@google/genai';
 import type { DraftStage } from './agent/types';
-import type { WritingStyleProfile } from './settings';
+
+/** The rating codes a drafted conclusion may carry — their MEANING is a user setting (`ratingDefinitions`), sent in the writing context. */
+export type RatingCode = 'C' | 'C*' | 'NC' | '-';
+const RATING_ENUM: RatingCode[] = ['C', 'C*', 'NC', '-'];
+const RATING_DESCRIPTION = 'One of the rating codes; what each means is given in the rating definitions.';
+
+const STAGE_TITLE: Record<DraftStage, string> = { stage1: 'Stage 1 (Test of Design)', stage2: 'Stage 2 (Test of Effectiveness)' };
+/** What each stage verifies — audit method, not house writing style. */
+const STAGE_PURPOSE: Record<DraftStage, string> = {
+	stage1: 'Stage 1 (Test of Design) verifies the control is correctly DESIGNED — that policy/configuration establishes it.',
+	stage2: 'Stage 2 (Test of Effectiveness) verifies the control actually OPERATES as designed in practice, from interview evidence and walkthroughs.',
+};
+
+/** One retrieved piece of evidence as a model sees it — see `EvidenceLedger`. */
+export interface EvidenceForPrompt {
+	id: string;
+	/** Which index it came from, e.g. "evidence", "interviewEvidence", "standards". */
+	source: string;
+	/** File name including its extension. */
+	fileName: string;
+	path: string;
+	/** Page/line/offset within the file, when known. */
+	location: string;
+	text: string;
+}
+
+/** Renders evidence items with their ids, file names and locations verbatim, so any citation format the writing rules ask for can be produced from them. */
+export function formatEvidenceItems(items: EvidenceForPrompt[]): string {
+	if (items.length === 0) return '(no evidence items)';
+	return items
+		.map((e) => `[${e.id}] File: ${e.fileName} — path: ${e.path}${e.location ? ` — location: ${e.location}` : ''} — index: ${e.source}${e.source === 'standards' ? ' (requirement text, NOT evidence of compliance)' : ''}\n${e.text}`)
+		.join('\n\n');
+}
+
+export type LessonVerdict = 'general' | 'duplicate' | 'control_specific' | 'conflicts_with_rules' | 'none';
+
+export interface PrepareConclusionInput {
+	controlNumber: string;
+	controlText: string;
+	stages: DraftStage[];
+	/** From `buildWritingContext` (purpose 'draft'), including this control's guidance and lessons. */
+	writingContext: string;
+	evidence: EvidenceForPrompt[];
+	/** The researching agent's own interpretation — never a substitute for the evidence items. */
+	notes: string;
+	priorConclusions: Partial<Record<DraftStage, string>>;
+	requestedChanges: string[];
+	/** The user's own instructions for this item (e.g. a queue note), highest precedence. */
+	userInstructions?: string;
+}
 
 export interface RerankedSnippet {
 	index: number;
@@ -219,10 +270,9 @@ export interface DraftedControl {
 	thinking: string;
 	standard: string;
 	topic: string;
-	/** The full Stage 1 conclusion block, following the writing rules exactly — Findings, Observations/Recommendations, and Evidence sub-parts all belong inside this one block. */
+	/** The full Stage 1 conclusion, in whatever form the writing rules prescribe. */
 	todConclusion: string;
-	/** C = conform, C* = conform but with observation, NC = non-conform with recommendation. */
-	todRating: 'C' | 'C*' | 'NC';
+	todRating: RatingCode;
 }
 
 const DRAFT_CONTROL_SCHEMA: Schema = {
@@ -241,13 +291,12 @@ const DRAFT_CONTROL_SCHEMA: Schema = {
 		todConclusion: {
 			type: Type.STRING,
 			description:
-				'The full Test of Design conclusion block, following the writing rules exactly (Findings, then Observations/Recommendations, then Evidence, as sub-parts of this one block). Nothing except what the rules produce.',
+				'The complete Test of Design conclusion, in exactly the form the writing rules prescribe.',
 		},
 		todRating: {
 			type: Type.STRING,
-			enum: ['C', 'C*', 'NC'],
-			description:
-				'C = conform, no issues. C* = conform but with an observation/minor note. NC = non-conform, a recommendation is required.',
+			enum: RATING_ENUM,
+			description: RATING_DESCRIPTION,
 		},
 	},
 	required: [
@@ -260,10 +309,9 @@ const DRAFT_CONTROL_SCHEMA: Schema = {
 
 export interface DraftedStage2 {
 	thinking: string;
-	/** The full Stage 2 (Test of Effectiveness) conclusion block — same idea as `DraftedControl.todConclusion`: one piece of text containing whatever Findings/Observations-Recommendations/Evidence sub-parts the writing rules require. */
+	/** The full Stage 2 (Test of Effectiveness) conclusion, in whatever form the writing rules prescribe. */
 	toeConclusion: string;
-	/** C = conform, C* = conform but with observation, NC = non-conform with recommendation. */
-	toeRating: 'C' | 'C*' | 'NC';
+	toeRating: RatingCode;
 }
 
 const DRAFT_STAGE2_SCHEMA: Schema = {
@@ -272,13 +320,12 @@ const DRAFT_STAGE2_SCHEMA: Schema = {
 		toeConclusion: {
 			type: Type.STRING,
 			description:
-				'The full Test of Effectiveness conclusion block, following the writing rules exactly (Findings, then Observations/Recommendations, then Evidence, as sub-parts of this one block). Nothing except what the rules produce.',
+				'The complete Test of Effectiveness conclusion, in exactly the form the writing rules prescribe.',
 		},
 		toeRating: {
 			type: Type.STRING,
-			enum: ['C', 'C*', 'NC'],
-			description:
-				'C = conform, no issues. C* = conform but with an observation/minor note. NC = non-conform, a recommendation is required.',
+			enum: RATING_ENUM,
+			description: RATING_DESCRIPTION,
 		},
 	},
 	required: ['toeConclusion', 'toeRating'],
@@ -288,7 +335,9 @@ const DRAFT_STAGE2_SCHEMA: Schema = {
 export interface PreparedConclusionStage {
 	stage: DraftStage;
 	conclusionText: string;
-	rating: 'C' | 'C*' | 'NC';
+	rating: RatingCode;
+	/** Ledger ids of the evidence items the conclusion relies on. */
+	citedEvidenceIds: string[];
 	/** What was taken as given because it was not explicit in the evidence provided. */
 	assumptions: string[];
 	/** Evidence gaps or open questions NOT resolved by what was given — never folded silently into "satisfied". */
@@ -305,12 +354,13 @@ const PREPARED_CONCLUSION_SCHEMA: Schema = {
 				type: Type.OBJECT,
 				properties: {
 					stage: { type: Type.STRING, enum: ['stage1', 'stage2'] },
-					conclusionText: { type: Type.STRING, description: 'The full conclusion block for this stage, following the writing rules exactly.' },
-					rating: { type: Type.STRING, enum: ['C', 'C*', 'NC'], description: 'C = conform, no issues. C* = conform but with an observation/minor note. NC = non-conform, a recommendation is required.' },
+					conclusionText: { type: Type.STRING, description: 'The complete conclusion for this stage, in exactly the form the writing rules prescribe.' },
+					rating: { type: Type.STRING, enum: RATING_ENUM, description: RATING_DESCRIPTION },
+					citedEvidenceIds: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'The [ev…] ids of the evidence items this conclusion relies on.' },
 					assumptions: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'What was taken as given because it was not explicit in the evidence provided. Empty array if genuinely none.' },
 					unresolvedIssues: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Evidence gaps or open questions NOT resolved by what was given — never silently treated as satisfied. Empty array only if genuinely none.' },
 				},
-				required: ['stage', 'conclusionText', 'rating', 'assumptions', 'unresolvedIssues'],
+				required: ['stage', 'conclusionText', 'rating', 'citedEvidenceIds', 'assumptions', 'unresolvedIssues'],
 			},
 		},
 	},
@@ -326,6 +376,12 @@ export interface QaBatchItemInput {
 	conclusionText: string;
 	rating: string;
 	evidenceReferences: string[];
+	/** Verbatim evidence excerpts the writer had — preferred over `evidenceText`/`evidenceReferences`. */
+	evidence?: EvidenceForPrompt[];
+	/** Evidence the writer had, as plain text, when no ledger excerpts exist. */
+	evidenceText?: string;
+	/** Per-item extras for a batch covering several controls: audit guidance, reviewer feedback, lessons. */
+	itemContext?: string;
 }
 
 /** One item's result from `qaReviewConclusionsBatch`. */
@@ -356,186 +412,6 @@ const QA_BATCH_SCHEMA: Schema = {
 					findings: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Specific issues found. Empty array only if genuinely none.' },
 				},
 				required: ['controlId', 'stage', 'pass', 'correctedConclusionText', 'correctedRating', 'findings'],
-			},
-		},
-	},
-	required: ['results'],
-};
-
-/** One rule violation found by `submitterFinalCheck` — both fields are mandatory per violation, never a vague "doesn't follow the rules". */
-export interface SubmitterViolation {
-	/** The exact rule text violated, copied word-for-word from the writing rules or prohibited-wording list given to the model — never paraphrased or summarized. */
-	ruleQuote: string;
-	/** The exact change required — names the precise sentence/phrase in the conclusion and its exact replacement (or states it must be deleted), never a vague instruction. */
-	requiredModification: string;
-}
-
-/** One item's result from `submitterFinalCheck` — see `submitterAgent.ts`. There is no "corrected" text here: this gate only approves or blocks. */
-export interface SubmitterCheckItemResult {
-	controlId: string;
-	stage: DraftStage;
-	approved: boolean;
-	violations: SubmitterViolation[];
-}
-
-const SUBMITTER_CHECK_SCHEMA: Schema = {
-	type: Type.OBJECT,
-	properties: {
-		results: {
-			type: Type.ARRAY,
-			description: 'Exactly one entry per item checked, in the same order.',
-			items: {
-				type: Type.OBJECT,
-				properties: {
-					controlId: { type: Type.STRING, description: 'Copied exactly from the item checked.' },
-					stage: { type: Type.STRING, enum: ['stage1', 'stage2'] },
-					approved: { type: Type.BOOLEAN, description: 'True only if every rule below is met exactly, with zero violations.' },
-					violations: {
-						type: Type.ARRAY,
-						description: 'Empty array only if approved. Every entry MUST quote the exact rule text violated and state the exact modification required — never blank or vague.',
-						items: {
-							type: Type.OBJECT,
-							properties: {
-								ruleQuote: { type: Type.STRING, description: 'The exact rule text violated, copied word-for-word from the writing rules or prohibited wording given below — never paraphrased.' },
-								requiredModification: { type: Type.STRING, description: 'The exact change required: name the precise sentence/phrase in the conclusion and its exact replacement, or state it must be deleted.' },
-							},
-							required: ['ruleQuote', 'requiredModification'],
-						},
-					},
-				},
-				required: ['controlId', 'stage', 'approved', 'violations'],
-			},
-		},
-	},
-	required: ['results'],
-};
-
-// ─── Rapid Fire (Epic 8) ────────────────────────────────────────────────────
-
-export interface SimilarityBatchAssignment {
-	controlNumber: string;
-	batchLabel: string;
-	/** One sentence: why this control landed in this batch — kept for the "explanation" guardrail (FR-8.3), not just a label. */
-	reason: string;
-}
-
-export interface SimilarityBatchPlan {
-	thinking: string;
-	batchLabels: string[];
-	/** Terms genuinely shared by a batch's controls — explicitly NOT generic words like "documented"/"reviewed"/"approved" (guarded against in the prompt). */
-	sharedTermsByBatch: Record<string, string[]>;
-	assignments: SimilarityBatchAssignment[];
-}
-
-const SIMILARITY_BATCH_SCHEMA: Schema = {
-	type: Type.OBJECT,
-	properties: {
-		batchLabels: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Final, deduplicated set of topic-batch labels in use.' },
-		sharedTermsByBatch: {
-			type: Type.ARRAY,
-			description: 'One entry per batch label, listing the specific shared terms (framework section, technology, process, evidence type — never generic words like "documented"/"reviewed"/"approved") that justify grouping its controls.',
-			items: {
-				type: Type.OBJECT,
-				properties: {
-					batchLabel: { type: Type.STRING },
-					terms: { type: Type.ARRAY, items: { type: Type.STRING } },
-				},
-				required: ['batchLabel', 'terms'],
-			},
-		},
-		assignments: {
-			type: Type.ARRAY,
-			description: 'Exactly one entry per control given.',
-			items: {
-				type: Type.OBJECT,
-				properties: {
-					controlNumber: { type: Type.STRING },
-					batchLabel: { type: Type.STRING, description: 'One of batchLabels.' },
-					reason: { type: Type.STRING, description: 'One sentence: specifically why this control fits this batch (shared section/technology/process/evidence type) — never just "similar topic".' },
-				},
-				required: ['controlNumber', 'batchLabel', 'reason'],
-			},
-		},
-	},
-	required: ['batchLabels', 'sharedTermsByBatch', 'assignments'],
-};
-
-export interface ExtractedEvidenceFact {
-	text: string;
-	sourcePath: string;
-	location: string;
-	/** Every control number (from this batch) this fact actually supports — never assigned by topic similarity alone (FR-8.4's critical rule). */
-	controlNumbers: string[];
-	stages: DraftStage[];
-}
-
-export interface ThemeEvidenceExtraction {
-	thinking: string;
-	facts: ExtractedEvidenceFact[];
-	/** Per control number, anything the batch's retrieved evidence does NOT cover — carried into drafting as an honest gap, never silently dropped. */
-	unresolvedQuestions: string[];
-}
-
-const THEME_EVIDENCE_SCHEMA: Schema = {
-	type: Type.OBJECT,
-	properties: {
-		facts: {
-			type: Type.ARRAY,
-			description: 'Discrete evidence facts extracted from the retrieved snippets, each explicitly mapped to the control(s)/stage(s) it actually supports.',
-			items: {
-				type: Type.OBJECT,
-				properties: {
-					text: { type: Type.STRING, description: 'The fact itself, concisely, in your own words — not a copy of the whole snippet.' },
-					sourcePath: { type: Type.STRING, description: 'Exact file path of the snippet this came from.' },
-					location: { type: Type.STRING, description: 'Page/line/section within that file, if given in the snippet label.' },
-					controlNumbers: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'ONLY controls (from this batch) this specific fact actually supports — never every control in the batch just because they share a topic.' },
-					stages: { type: Type.ARRAY, items: { type: Type.STRING, enum: ['stage1', 'stage2'] }, description: 'Which stage(s) this fact is relevant to.' },
-				},
-				required: ['text', 'sourcePath', 'location', 'controlNumbers', 'stages'],
-			},
-		},
-		unresolvedQuestions: {
-			type: Type.ARRAY,
-			items: { type: Type.STRING },
-			description: 'What this batch\'s controls need that the retrieved evidence does not cover — be specific, e.g. "C-4.2.1: no evidence found of the change-approval workflow". Empty array only if genuinely none.',
-		},
-	},
-	required: ['facts', 'unresolvedQuestions'],
-};
-
-export interface BatchDraftItemInput {
-	controlNumber: string;
-	stage: DraftStage;
-	controlText: string;
-	priorConclusion: string;
-}
-
-export interface BatchDraftItemResult {
-	controlNumber: string;
-	stage: DraftStage;
-	conclusionText: string;
-	rating: string;
-	assumptions: string[];
-	unresolvedIssues: string[];
-}
-
-const BATCH_DRAFT_SCHEMA: Schema = {
-	type: Type.OBJECT,
-	properties: {
-		results: {
-			type: Type.ARRAY,
-			description: 'Exactly one entry per requested (controlNumber, stage) item — never merged, never omitted.',
-			items: {
-				type: Type.OBJECT,
-				properties: {
-					controlNumber: { type: Type.STRING, description: 'Copied exactly from the request.' },
-					stage: { type: Type.STRING, enum: ['stage1', 'stage2'] },
-					conclusionText: { type: Type.STRING, description: 'The full conclusion block for this control/stage, following the writing rules exactly. Built only from the evidence facts given for THIS control — never a fact mapped to a different control, even in the same batch.' },
-					rating: { type: Type.STRING, enum: ['C', 'C*', 'NC'] },
-					assumptions: { type: Type.ARRAY, items: { type: Type.STRING } },
-					unresolvedIssues: { type: Type.ARRAY, items: { type: Type.STRING } },
-				},
-				required: ['controlNumber', 'stage', 'conclusionText', 'rating', 'assumptions', 'unresolvedIssues'],
 			},
 		},
 	},
@@ -792,25 +668,6 @@ const CONTROL_SELECTION_SCHEMA: Schema = {
 	},
 	required: ['limit', 'selected'],
 };
-
-/** The configured writing rules per stage — Stage 1 (ToD) and Stage 2 (ToE) each have their own, set in Auditor settings. */
-export interface StageWritingRules {
-	stage1: string;
-	stage2: string;
-}
-
-/**
- * Renders the writing rules for exactly the stages being drafted, each under its own heading. Every
- * drafting prompt goes through this so the explicit rules are ALWAYS sent, for every stage in the
- * call — previously a call drafting both stages sent only the Stage 1 rules, and a batch of Stage 2
- * items sent the Stage 1 rules too.
- */
-function writingRulesBlock(stages: DraftStage[], rules: StageWritingRules): string {
-	const wanted: DraftStage[] = (['stage1', 'stage2'] as const).filter((s) => stages.includes(s));
-	return wanted
-		.map((s) => `${s === 'stage1' ? 'Stage 1 (ToD)' : 'Stage 2 (ToE)'} writing rules:\n${rules[s].trim() || '(none configured)'}`)
-		.join('\n\n');
-}
 
 export class GeminiGenerate {
 	private ai: GoogleGenAI;
@@ -1085,69 +942,46 @@ export class GeminiGenerate {
 	}
 
 	/**
-	 * Drafts the Test of Design conclusion block + rating from the accumulated, user-curated
-	 * retrieval context, strictly following the given writing rules for phrasing, and separately
-	 * identifies the standard + topic for the control record's own fields.
+	 * Step 4 of the manual control-drafting pipeline: drafts the Test of Design conclusion + rating,
+	 * and identifies the standard + topic for the control record's own fields. `writingContext` comes
+	 * from `buildWritingContext` — the writing rules are passed through verbatim, never paraphrased here.
 	 */
 	async draftControl(
 		controlUnderstanding: string,
 		evidenceContext: string,
 		similarControlsContext: string,
-		writingRules: string,
-		guidance: string,
+		writingContext: string,
+		userInstructions: string,
 	): Promise<DraftedControl> {
 		const prompt = [
-			'You are an auditor drafting the Test of Design conclusion for a control.',
-			'Use the control understanding, the evidence found in the vault, and the style of',
-			'previously written controls to draft it.',
+			'You are an auditor drafting the Test of Design (Stage 1) conclusion for a control, from the control understanding, the evidence found in the vault, and the style of previously written controls.',
+			'"todConclusion" is the ENTIRE conclusion as one piece of text, in exactly the form the writing rules below prescribe — never split it across fields or omit anything the rules require.',
+			'Choose "todRating" from the rating codes defined below, consistent with what the conclusion says.',
+			'Also identify the name of the standard this control/requirement comes from, and a short topic label for it, from the control understanding.',
 			'',
-			'You MUST follow the writing rules below exactly for phrasing and structure. The',
-			'"todConclusion" field is the ENTIRE conclusion block as one piece of text — it must',
-			'contain all of the sub-parts the writing rules define (e.g. Findings, then',
-			'Observations/Recommendations, then Evidence), each properly labeled within that single',
-			'block exactly as the rules specify. Do not split these into separate fields or omit any',
-			'sub-part the rules require.',
+			writingContext,
 			'',
-			'Decide the todRating: "C" if fully conform with no issues, "C*" if conform but with a',
-			'minor observation, "NC" if a non-conformity requiring a recommendation was found.',
-			'',
-			'Also identify the name of the standard this control/requirement comes from, and a short',
-			'topic label for it (e.g. "Device Management"), from the control understanding below.',
-			'',
-			'Writing rules:',
-			writingRules,
-			'',
-			...(guidance
-				? [
-						'Additional guidance for finalizing this report:',
-						guidance,
-						'',
-					]
-				: []),
+			...(userInstructions.trim() ? ['The user\'s instructions for this draft:', userInstructions.trim(), ''] : []),
 			'Control understanding:',
 			controlUnderstanding,
 			'',
 			'Evidence:',
 			evidenceContext || '(none selected)',
 			'',
-			'Similar previously written controls (style reference):',
+			'Similar previously written controls (style reference only — the writing rules take precedence):',
 			similarControlsContext || '(none selected)',
 			'',
-			'Draft the Test of Design assessment now, following the writing rules exactly.',
+			'Draft the Test of Design conclusion now.',
 		].join('\n');
 
-		const { thinking, parsed } = await this.generateStructured<
-			Omit<DraftedControl, 'thinking'>
-		>(prompt, DRAFT_CONTROL_SCHEMA);
+		const { thinking, parsed } = await this.generateStructured<Omit<DraftedControl, 'thinking'>>(prompt, DRAFT_CONTROL_SCHEMA);
 		return { thinking, ...parsed };
 	}
 
 	/**
-	 * Drafts the Test of Effectiveness (Stage 2) conclusion block + rating for a control that
-	 * already has its Stage 1 conclusion written. Unlike `draftControl`, the citable evidence here
-	 * comes from interview evidence (not general audit evidence) plus other related written
-	 * controls; supporting standards are also fetched via RAG, but purely so the model understands
-	 * the requirement — never the standards/evidence stores as *evidence* for the conclusion.
+	 * Drafts the Test of Effectiveness (Stage 2) conclusion + rating for a control that already has
+	 * its Stage 1 conclusion written. Supporting standards are given only so the model understands
+	 * the requirement — never as evidence.
 	 */
 	async draftStage2Control(
 		controlText: string,
@@ -1155,467 +989,273 @@ export class GeminiGenerate {
 		standardsContext: string,
 		interviewEvidenceContext: string,
 		relatedControlsContext: string,
-		writingRules: string,
-		guidance: string,
+		writingContext: string,
+		userInstructions: string,
 	): Promise<DraftedStage2> {
 		const prompt = [
-			'You are an auditor drafting the Test of Effectiveness (Stage 2) conclusion for a control',
-			'that has already passed Test of Design. Test of Effectiveness verifies, via interview',
-			'evidence, that the control actually operates as designed in practice.',
+			'You are an auditor drafting the Test of Effectiveness (Stage 2) conclusion for a control that has already passed Test of Design. Test of Effectiveness verifies, via interview evidence, that the control actually operates as designed in practice.',
+			'"toeConclusion" is the ENTIRE conclusion as one piece of text, in exactly the form the writing rules below prescribe — never split it across fields or omit anything the rules require.',
+			'Choose "toeRating" from the rating codes defined below, consistent with what the conclusion says.',
+			'The supporting standards are given ONLY so you understand what the control requires — they are not evidence and must never be cited as evidence.',
 			'',
-			'You MUST follow the writing rules below exactly for phrasing and structure. The',
-			'"toeConclusion" field is the ENTIRE conclusion block as one piece of text — it must',
-			'contain all of the sub-parts the writing rules define (e.g. Findings, then',
-			'Observations/Recommendations, then Evidence), each properly labeled within that single',
-			'block exactly as the rules specify. Do not split these into separate fields or omit any',
-			'sub-part the rules require.',
+			writingContext,
 			'',
-			'Decide the toeRating: "C" if fully conform with no issues, "C*" if conform but with a',
-			'minor observation, "NC" if a non-conformity requiring a recommendation was found.',
-			'',
-			'The supporting standards below are given ONLY so you correctly understand what the control',
-			'requires — never cite them as evidence in the Evidence section; only interview evidence and',
-			'related controls may be cited there.',
-			'',
-			'Writing rules:',
-			writingRules,
-			'',
-			...(guidance
-				? [
-						'Additional guidance for finalizing this report:',
-						guidance,
-						'',
-					]
-				: []),
+			...(userInstructions.trim() ? ['The user\'s instructions for this draft:', userInstructions.trim(), ''] : []),
 			'Control:',
 			controlText,
 			'',
 			'Stage 1 (Test of Design) conclusion, for context:',
 			stage1Context || '(none)',
 			'',
-			'Supporting standards (context only, not citable evidence):',
+			'Supporting standards (context only, not evidence):',
 			standardsContext || '(none selected)',
 			'',
 			'Interview evidence:',
 			interviewEvidenceContext || '(none selected)',
 			'',
-			'Related previously written controls (style reference):',
+			'Related previously written controls (style reference only — the writing rules take precedence):',
 			relatedControlsContext || '(none selected)',
 			'',
-			'Draft the Test of Effectiveness conclusion now, following the writing rules exactly.',
+			'Draft the Test of Effectiveness conclusion now.',
 		].join('\n');
 
-		const { thinking, parsed } = await this.generateStructured<
-			Omit<DraftedStage2, 'thinking'>
-		>(prompt, DRAFT_STAGE2_SCHEMA);
+		const { thinking, parsed } = await this.generateStructured<Omit<DraftedStage2, 'thinking'>>(prompt, DRAFT_STAGE2_SCHEMA);
 		return { thinking, ...parsed };
 	}
 
-	/** One stage's drafted conclusion, as produced by `prepareControlConclusion` — see `prepare_control_conclusion` (src/agent/tools/conclusion.ts), the chat agent's dedicated drafting tool. */
-	async prepareControlConclusion(
-		controlText: string,
-		stages: DraftStage[],
-		cachedEvidenceContext: string,
-		priorConclusion: string,
-		requestedChanges: string[],
-		writingRules: StageWritingRules,
-		guidance: string,
-		model?: string,
-	): Promise<{ thinking: string; stages: PreparedConclusionStage[]; usage: GenerateContentResponse['usageMetadata'] }> {
-		const stageInstructions: Record<DraftStage, string> = {
-			stage1: 'Stage 1 (Test of Design) verifies the control is correctly DESIGNED — that policy/configuration establishes it, from general audit evidence.',
-			stage2: 'Stage 2 (Test of Effectiveness) verifies the control actually OPERATES as designed in practice, from interview evidence/walkthroughs.',
-		};
+	/**
+	 * The agent's conclusion writer (`prepare_control_conclusion`): drafts one control's requested
+	 * stage(s) from VERBATIM evidence excerpts (the evidence ledger), never from a paraphrase alone,
+	 * with gaps and assumptions kept separate from the conclusion text.
+	 */
+	async prepareControlConclusion(input: PrepareConclusionInput, model?: string): Promise<{ stages: PreparedConclusionStage[]; usage: GenerateContentResponse['usageMetadata'] }> {
+		const requested = (['stage1', 'stage2'] as const).filter((s) => input.stages.includes(s));
+		const prior = requested.flatMap((s) => (input.priorConclusions[s]?.trim() ? [`Existing ${STAGE_TITLE[s]} conclusion (revise it rather than starting over, unless the requested changes say otherwise):`, input.priorConclusions[s]?.trim() ?? '', ''] : []));
 		const prompt = [
-			'You are an auditor drafting one or more conclusions for a single control, via a dedicated',
-			'conclusion-generation tool rather than free-form prompting. Produce exactly one entry in',
-			'"stages" for each stage requested below — independent of each other, each with its own',
-			'conclusionText and rating.',
+			'You are an auditor writing the conclusion(s) for ONE control. Produce exactly one entry in "stages" for each stage requested, each independent, with its own conclusionText and rating.',
+			...requested.map((s) => STAGE_PURPOSE[s]),
 			'',
-			...stages.map((s) => stageInstructions[s]),
+			'Ground rules (they apply on top of the writing rules):',
+			'- Use ONLY the evidence items listed at the end. Never invent a document, file name, page, date, person, walkthrough, interview or fact. Refer to sources by the file names and locations exactly as given, in the citation form the writing rules prescribe.',
+			'- Scope: address ONLY what the control text requires. Do not conclude, observe or recommend anything about a related topic the control does not ask about, even if the evidence mentions it.',
+			'- Gaps: where the evidence does not clearly cover something the control requires, state that explicitly in the conclusion (in the form the writing rules prescribe) instead of inferring it, and list it in unresolvedIssues. Missing evidence is never satisfactory.',
+			'- List in assumptions anything you took as given that is not explicit in the evidence.',
+			'- Choose the rating from the rating codes defined below, consistent with what the conclusion text says.',
+			'- citedEvidenceIds: the [ev…] ids of the evidence items the conclusion relies on.',
 			'',
-			'You MUST follow the writing rules below exactly for phrasing and structure. Each',
-			'conclusionText is the ENTIRE conclusion block as one piece of text — it must contain all of',
-			'the sub-parts the writing rules define (e.g. Findings, then Observations/Recommendations,',
-			'then Evidence), each properly labeled within that single block exactly as the rules specify.',
+			input.writingContext,
 			'',
-			'Decide each rating: "C" if fully conform with no issues, "C*" if conform but with a minor',
-			'observation, "NC" if a non-conformity requiring a recommendation was found.',
+			`Control ${input.controlNumber}:`,
+			input.controlText,
 			'',
-			'CRITICAL: never treat missing or absent evidence as satisfactory. If the evidence below does',
-			'not actually cover something the control requires, that is a gap — list it in',
-			'unresolvedIssues for that stage, and let it inform (do not silently ignore it for) the',
-			'rating. List in assumptions anything you had to take as given because it was not explicit in',
-			'what was provided (e.g. "assumed the named policy document is still current"). Both arrays',
-			'must be empty only when genuinely nothing applies — never omit a known gap to look complete.',
+			...(input.userInstructions?.trim() ? ['The user\'s instructions for this item:', input.userInstructions.trim(), ''] : []),
+			...prior,
+			...(input.requestedChanges.length > 0 ? ['Requested changes — address every one:', ...input.requestedChanges.map((c) => `- ${c}`), ''] : []),
+			...(input.notes.trim() ? ['Researcher\'s notes (interpretation only — every fact must still come from the evidence items below):', input.notes.trim(), ''] : []),
+			'Evidence items (verbatim excerpts):',
+			formatEvidenceItems(input.evidence),
 			'',
-			'CRITICAL — scope precision: address ONLY what the control text below actually specifies. Do',
-			'NOT draw conclusions, observations, or recommendations about a related-but-unspecified topic',
-			'just because the evidence happens to mention it — if it is not something THIS control',
-			'requires, leave it out entirely rather than commenting on it.',
-			'',
-			'CRITICAL — transparency over inference: where the evidence does not clearly cover a point the',
-			'control DOES require, say so explicitly in the conclusion text (e.g. "no conclusion can be',
-			'made on X due to insufficient evidence") rather than presenting an inferred or assumed',
-			'conclusion as settled fact. A stated gap is always preferable to a hallucinated conclusion —',
-			'never extrapolate from adjacent or loosely related evidence to fill a gap.',
-			'',
-			writingRulesBlock(stages, writingRules),
-			'',
-			...(guidance ? ['Additional guidance for this control:', guidance, ''] : []),
-			'Control:',
-			controlText,
-			'',
-			...(priorConclusion ? ['Prior conclusion (for context, e.g. when revising):', priorConclusion, ''] : []),
-			...(requestedChanges.length > 0
-				? ['Specific changes requested for this revision — address every one of these:', requestedChanges.map((c) => `- ${c}`).join('\n'), '']
-				: []),
-			'Evidence gathered for this control (already retrieved — do not invent anything beyond this):',
-			cachedEvidenceContext || '(none provided)',
-			'',
-			'Draft the requested stage(s) now, following the writing rules exactly.',
+			`Write the requested stage(s) now: ${requested.map((s) => STAGE_TITLE[s]).join(' and ')}.`,
 		].join('\n');
 
-		const { thinking, parsed, usage } = await this.generateStructured<{ stages: PreparedConclusionStage[] }>(prompt, PREPARED_CONCLUSION_SCHEMA, model ?? this.model);
-		return { thinking, stages: parsed.stages, usage };
+		const { parsed, usage } = await this.generateStructured<{ stages: PreparedConclusionStage[] }>(prompt, PREPARED_CONCLUSION_SCHEMA, model ?? this.model, false);
+		return { stages: parsed.stages, usage };
 	}
 
 	/**
-	 * One control+stage's batched QA result, as produced by `qaReviewConclusionsBatch` — see
-	 * `qa_review_conclusions_batch` (src/agent/tools/qaBatch.ts). `writingRules` is the SAME
-	 * `defaultWritingRules`/`defaultStage2WritingRules` settings the drafting pipeline and
-	 * `prepareControlConclusion` already use — QA never gets its own separate copy of the rules, so
-	 * there is exactly one place they're maintained.
+	 * Independent QA of one or more drafted conclusions. Each item carries its OWN control text,
+	 * audit guidance/feedback and evidence — the same material the writer had — so QA judges what
+	 * the writer could actually see, and returns a corrected text that fixes every finding.
 	 */
 	async qaReviewConclusionsBatch(
 		items: QaBatchItemInput[],
-		writingRules: { stage1: string; stage2: string },
-		profile: WritingStyleProfile,
+		writingContext: string,
 		model?: string,
 	): Promise<{ thinking: string; results: QaBatchItemResult[]; usage: GenerateContentResponse['usageMetadata'] }> {
-		const stagesPresent = new Set(items.map((it) => it.stage));
-		const rulesBlock = [
-			stagesPresent.has('stage1') ? `Stage 1 (Test of Design) writing rules:\n${writingRules.stage1}` : '',
-			stagesPresent.has('stage2') ? `Stage 2 (Test of Effectiveness) writing rules:\n${writingRules.stage2}` : '',
-		].filter(Boolean).join('\n\n') || '(no rules configured)';
-		const prohibitedBlock = profile.prohibitedWording.length > 0
-			? profile.prohibitedWording.join(', ')
-			: '(none configured)';
 		const itemsBlock = items
 			.map((it, i) => [
-				`[${i}] Control ${it.controlId} — ${it.stage}`,
+				`[${i}] Control ${it.controlId} — ${STAGE_TITLE[it.stage]}`,
 				'Control/requirement text (the ONLY thing this conclusion may draw conclusions about):',
 				it.controlText,
+				...(it.itemContext?.trim() ? [it.itemContext.trim()] : []),
 				`Rating: ${it.rating}`,
-				`Evidence references: ${it.evidenceReferences.join(', ') || '(none listed)'}`,
+				...(it.evidence && it.evidence.length > 0
+					? ['Evidence the writer had (verbatim excerpts):', formatEvidenceItems(it.evidence)]
+					: it.evidenceText?.trim()
+						? ['Evidence the writer had:', it.evidenceText.trim()]
+						: [`Evidence references (no excerpt text available): ${it.evidenceReferences.join(', ') || '(none listed)'}`]),
 				'Conclusion text:',
 				it.conclusionText,
 			].join('\n'))
 			.join('\n\n');
 
 		const prompt = [
-			`You are independently QA-reviewing a batch of ${items.length} drafted audit conclusion(s)`,
-			`against the configured writing-style profile "${profile.name}" (version ${profile.version}).`,
-			'This is a genuine, separate check — not a restatement of the draft. For EACH item, by its',
-			'[index], verify:',
-			'- Scope precision (CRITICAL, check this first): the conclusion addresses ONLY what that',
-			'  item\'s own control/requirement text actually specifies. Fail the item if it draws any',
-			'  conclusion, observation, finding, or recommendation about a related-but-unspecified topic —',
-			'  even one the evidence happens to mention — that the control text itself does not require.',
-			'  Quote the offending sentence(s) in the finding and state plainly that they are out of scope',
-			'  and must be removed or narrowed in the corrected text.',
-			'- Honest "no conclusion possible" over inference: if the evidence does not clearly cover a',
-			'  point the control DOES require, the conclusion text must say so explicitly (e.g. "no',
-			'  conclusion can be made on X due to insufficient evidence") rather than presenting an',
-			'  inferred or assumed conclusion as settled fact. Fail any item that states something as',
-			'  fact by inferring/extrapolating from adjacent evidence instead of being explicit about the',
-			'  gap — precision and transparency about what is NOT known matters as much as what is.',
-			'- Evidence alignment: every claim is actually supported by the listed evidence references.',
-			'- No unsupported claims: nothing stated as fact beyond what the evidence references show.',
-			'- Internal consistency: the rating matches what the conclusion text itself describes.',
-			'- Required structure: the conclusion follows the writing rules\' required structure exactly.',
-			'- Style: tone/phrasing matches the configured rules below.',
-			'- Prohibited wording: flag (and remove/rephrase in the corrected text) any use of the',
-			'  prohibited words/phrases below, case-insensitive.',
-			'- Control/evidence-reference correctness: the control id is right and every evidence',
-			'  reference cited in the text is one of the ones listed for that item (never invented).',
+			`You are independently QA-reviewing ${items.length} drafted audit conclusion(s). This is a genuine, separate check, not a restatement of the draft. For EACH item, by its [index], check:`,
+			'1. Scope: the conclusion addresses ONLY what that item\'s control text requires. Quote any sentence about a related-but-unrequired topic and remove or narrow it in the corrected text.',
+			'2. Gaps stated, not inferred: anything the control requires that the item\'s evidence does not clearly cover must be stated explicitly as a gap — never presented as fact by inference from adjacent evidence.',
+			'3. Evidence support: every factual claim, file name, page and citation must be supported by the evidence given for THAT item. If the item has excerpts, judge against them. If it only lists references, check consistency with those references only — never fail an item merely because no excerpt text was provided.',
+			'4. Rating: consistent with the conclusion text and the rating definitions.',
+			'5. Full compliance with the writing rules, prohibited wording, the item\'s audit guidance, reviewer feedback and lessons.',
 			'',
-			'Do not do new research — only use what is given per item. If evidence is genuinely',
-			'insufficient to judge an item, say so in its findings and fail it; do not guess.',
+			'For each item return: pass (true ONLY if nothing needs to change); findings (each names the exact sentence and exactly what it must become — never a vague remark); correctedConclusionText (the complete text with EVERY finding fixed, staying strictly within that item\'s evidence — identical to the input when nothing needed to change; never blank); correctedRating (never blank). Do no new research.',
 			'',
-			'For each item, return pass/fail, a corrected version of the conclusion text and rating (the',
-			'SAME text/rating as the input when nothing needed to change — never leave these blank), and',
-			'the specific findings that justify the verdict (empty array only if genuinely none). Every',
-			'finding must be ACTIONABLE: name exactly what in the conclusion text has to change — which',
-			'sentence, what it should say instead or be replaced with — not just that something is wrong.',
-			'',
-			'Writing-style rules:',
-			rulesBlock,
-			'',
-			'Prohibited wording:',
-			prohibitedBlock,
+			writingContext,
 			'',
 			'Items to review:',
 			itemsBlock,
 		].join('\n');
 
-		const { thinking, parsed, usage } = await this.generateStructured<{ results: QaBatchItemResult[] }>(prompt, QA_BATCH_SCHEMA, model ?? this.model);
+		const { thinking, parsed, usage } = await this.generateStructured<{ results: QaBatchItemResult[] }>(prompt, QA_BATCH_SCHEMA, model ?? this.model, false);
 		return { thinking, results: parsed.results, usage };
 	}
 
-	/**
-	 * The swarm's final, strict compliance gate — see `submitterAgent.ts`. Unlike
-	 * `qaReviewConclusionsBatch`, this NEVER corrects anything: it only approves or blocks, and every
-	 * block must cite the exact rule text violated (word-for-word from `writingRules`/the profile's
-	 * prohibited wording) plus the exact modification required — never a vague "doesn't comply".
-	 */
-	async submitterFinalCheck(
-		items: QaBatchItemInput[],
-		writingRules: { stage1: string; stage2: string },
-		profile: WritingStyleProfile,
+	/** `find_evidence`, step 1: a handful of varied, keyword-dense search queries for one control. */
+	async generateEvidenceQueries(
+		input: { controlText: string; stages: DraftStage[]; focus: string; writingContext: string },
 		model?: string,
-	): Promise<{ thinking: string; results: SubmitterCheckItemResult[]; usage: GenerateContentResponse['usageMetadata'] }> {
-		const stagesPresent = new Set(items.map((it) => it.stage));
-		const rulesBlock = [
-			stagesPresent.has('stage1') ? `Stage 1 (Test of Design) writing rules:\n${writingRules.stage1}` : '',
-			stagesPresent.has('stage2') ? `Stage 2 (Test of Effectiveness) writing rules:\n${writingRules.stage2}` : '',
-		].filter(Boolean).join('\n\n') || '(no rules configured)';
-		const prohibitedBlock = profile.prohibitedWording.length > 0
-			? profile.prohibitedWording.join(', ')
-			: '(none configured)';
-		const itemsBlock = items
-			.map((it, i) => [
-				`[${i}] Control ${it.controlId} — ${it.stage}`,
-				'Control/requirement text:',
-				it.controlText,
-				`Rating: ${it.rating}`,
-				`Evidence references: ${it.evidenceReferences.join(', ') || '(none listed)'}`,
-				'Conclusion text:',
-				it.conclusionText,
-			].join('\n'))
-			.join('\n\n');
-
+	): Promise<{ queries: string[]; usage: GenerateContentResponse['usageMetadata'] }> {
 		const prompt = [
-			`You are the FINAL, strict compliance gate for ${items.length} drafted audit conclusion(s) —`,
-			'the last check before anything can reach the user. You do NOT rewrite, correct, or soften',
-			'anything; you only decide APPROVE or BLOCK, per item, strictly against the rules below.',
+			'You write search queries for a semantic (embedding) index of an audited organisation\'s evidence documents and interview notes, to find everything needed to assess ONE audit control.',
+			`Stages being assessed: ${(['stage1', 'stage2'] as const).filter((s) => input.stages.includes(s)).map((s) => STAGE_TITLE[s]).join(', ')}.`,
+			'Write 3 to 6 queries that together cover every distinct requirement in the control text, each phrased the way the AUDITED organisation\'s own documents would describe it (policy, procedure, configuration, records, logs, reports, meeting/interview wording) — keyword-dense, with synonyms, not questions.',
 			'',
-			'For EACH item, by its [index]:',
-			'- Compare the conclusion text sentence-by-sentence against the writing rules for its stage',
-			'  and the prohibited-wording list. Treat every rule as binding, not a suggestion.',
-			'- Approve ONLY if every rule is met exactly, with zero violations. Any doubt means BLOCK.',
-			'- For EVERY violation, you MUST quote the exact rule text violated — copied WORD FOR WORD',
-			'  from the writing rules or prohibited-wording list below, never paraphrased or summarized.',
-			'- For EVERY violation, you MUST also state the EXACT modification required: name the precise',
-			'  sentence or phrase in the conclusion text and exactly what it must become (the replacement',
-			'  text verbatim, or "delete this sentence") — never a vague instruction like "improve this"',
-			'  or "needs to comply with the rules".',
-			'- An item with zero violations is approved; an item with any violation at all is blocked —',
-			'  there is no partial pass.',
+			input.writingContext,
 			'',
-			'Writing-style rules:',
-			rulesBlock,
-			'',
-			'Prohibited wording:',
-			prohibitedBlock,
-			'',
-			'Items to check:',
-			itemsBlock,
+			...(input.focus.trim() ? ['Focus requested by the agent:', input.focus.trim(), ''] : []),
+			'Control text:',
+			input.controlText,
 		].join('\n');
-
-		const { thinking, parsed, usage } = await this.generateStructured<{ results: SubmitterCheckItemResult[] }>(prompt, SUBMITTER_CHECK_SCHEMA, model ?? this.model);
-		return { thinking, results: parsed.results, usage };
+		const schema: Schema = {
+			type: Type.OBJECT,
+			properties: { queries: { type: Type.ARRAY, items: { type: Type.STRING }, description: '3–6 distinct, keyword-dense search queries.' } },
+			required: ['queries'],
+		};
+		const { parsed, usage } = await this.generateStructured<{ queries: string[] }>(prompt, schema, model ?? this.model, false);
+		return { queries: parsed.queries.map((q) => q.trim()).filter(Boolean), usage };
 	}
 
-	/**
-	 * The coordinator's own repair step when `submitterFinalCheck` blocks a draft: applies EXACTLY
-	 * the violations it cited (each already an exact rule quote + exact required modification —
-	 * never re-interpreted or re-researched here) and nothing else. The result goes straight back to
-	 * `submitterFinalCheck` for re-checking; this never guesses at what might be wrong beyond the
-	 * specific violations it was given.
-	 */
-	async applySubmitterFixes(
-		item: { controlId: string; stage: DraftStage; controlText: string; conclusionText: string; rating: string },
-		violations: SubmitterViolation[],
+	/** `find_evidence`, step 2: picks which retrieved passages genuinely bear on the control, and names what nothing covers. */
+	async selectEvidenceForControl(
+		input: { controlText: string; stages: DraftStage[]; focus: string; writingContext: string; candidates: { index: number; label: string; text: string }[] },
 		model?: string,
-	): Promise<{ thinking: string; conclusionText: string; rating: string; usage: GenerateContentResponse['usageMetadata'] }> {
-		const violationsBlock = violations
-			.map((v, i) => `[${i}] Violated rule (verbatim): "${v.ruleQuote}"\nRequired modification: ${v.requiredModification}`)
-			.join('\n\n');
+	): Promise<{ selected: { index: number; relevance: string }[]; gaps: string[]; usage: GenerateContentResponse['usageMetadata'] }> {
 		const prompt = [
-			`Apply EXACTLY the following required modification(s) to this audit conclusion for control ${item.controlId} (${item.stage}). Change nothing else — do not rewrite, rephrase, or "improve" anything beyond what each modification specifies.`,
+			'You are selecting evidence for assessing ONE audit control. From the retrieved passages below, keep every passage that genuinely helps establish whether the control requirement is met (or shows it is not), and drop passages that only share keywords. Order the kept passages most useful first.',
+			'Then list, specifically, which parts of the control requirement NONE of the passages cover.',
+			`Stages being assessed: ${(['stage1', 'stage2'] as const).filter((s) => input.stages.includes(s)).map((s) => STAGE_TITLE[s]).join(', ')}.`,
 			'',
-			'Control/requirement text (for context only):',
-			item.controlText,
+			input.writingContext,
 			'',
-			'Current conclusion text:',
-			item.conclusionText,
+			...(input.focus.trim() ? ['Focus requested by the agent:', input.focus.trim(), ''] : []),
+			'Control text:',
+			input.controlText,
 			'',
-			`Current rating: ${item.rating}`,
-			'',
-			'Required modification(s) — apply every one, exactly as specified:',
-			violationsBlock,
-			'',
-			'Return the complete corrected conclusion text (the whole text, not a diff or just the changed part) and the rating — unchanged unless a modification explicitly requires changing it.',
+			'Retrieved passages:',
+			input.candidates.map((c) => `[${c.index}] ${c.label}\n${c.text}`).join('\n\n') || '(none)',
 		].join('\n');
-
 		const schema: Schema = {
 			type: Type.OBJECT,
 			properties: {
-				conclusionText: { type: Type.STRING, description: 'The complete corrected conclusion text, with every listed modification applied exactly and nothing else changed.' },
-				rating: { type: Type.STRING, description: 'The rating — identical to the input unless a modification explicitly requires changing it.' },
+				selected: {
+					type: Type.ARRAY,
+					description: 'Kept passages, most useful first.',
+					items: {
+						type: Type.OBJECT,
+						properties: {
+							index: { type: Type.INTEGER, description: 'The passage\'s [index].' },
+							relevance: { type: Type.STRING, description: 'One short sentence: which part of the requirement it bears on.' },
+						},
+						required: ['index', 'relevance'],
+					},
+				},
+				gaps: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Parts of the requirement no passage covers. Empty only if genuinely none.' },
 			},
-			required: ['conclusionText', 'rating'],
+			required: ['selected', 'gaps'],
 		};
-		const { thinking, parsed, usage } = await this.generateStructured<{ conclusionText: string; rating: string }>(prompt, schema, model ?? this.model);
-		return { thinking, conclusionText: parsed.conclusionText, rating: parsed.rating, usage };
+		const { parsed, usage } = await this.generateStructured<{ selected: { index: number; relevance: string }[]; gaps: string[] }>(prompt, schema, model ?? this.model, false);
+		return { selected: parsed.selected, gaps: parsed.gaps, usage };
 	}
 
 	/**
-	 * Rapid Fire Phase 1 (FR-8.3): groups a potentially large set of controls into bounded topic
-	 * batches using semantic + deterministic signal (framework section, family, technology, process,
-	 * evidence type, requested stage) — guarded against grouping purely on generic words like
-	 * "documented"/"reviewed"/"approved". Token-budget splitting (FR-8.3's "split a batch when its
-	 * combined context exceeds the available token budget") is done by the caller from
-	 * `estimatedContextTokens`, not here — the model only proposes topic coherence.
+	 * Turns one reviewer signal (a rejection comment, a note, or a hand edit) into a reusable lesson —
+	 * or decides it is specific to that control, a duplicate of an existing lesson, or in conflict
+	 * with the current writing rules (which always win).
 	 */
-	async buildSimilarityBatches(
-		controls: { number: string; standard: string; topic: string; control: string; stages: DraftStage[] }[],
+	async distillReviewerSignal(
+		input: { signal: string; controlNumber: string; controlText: string; stage: DraftStage; writingContext: string; existingLessons: { id: string; text: string }[] },
 		model?: string,
-	): Promise<{ thinking: string; plan: SimilarityBatchPlan; usage: GenerateContentResponse['usageMetadata'] }> {
-		const controlsBlock = controls
-			.map((c) => `[${c.number}] ${c.standard}${c.topic ? ` — ${c.topic}` : ''} (${c.stages.join('+')})\n${c.control}`)
-			.join('\n\n');
+	): Promise<{ kind: LessonVerdict; lesson: string; duplicateOfId: string; appliesTo: 'all_conclusions' | 'similar_controls'; bothStages: boolean; usage: GenerateContentResponse['usageMetadata'] }> {
 		const prompt = [
-			'You are building bounded topic batches of audit controls so they can later share research',
-			'and QA context efficiently. Group controls that genuinely share a framework section, control',
-			'family, technology, process, or evidence type — NOT merely because their text contains the',
-			'same generic words (e.g. "documented", "reviewed", "approved" prove nothing on their own).',
+			'An audit reviewer gave the feedback below on a drafted conclusion. Decide whether it teaches a GENERAL lesson that should apply to future conclusions for other controls too.',
+			'- "general": it does. Write the lesson as one short, imperative instruction that makes sense without this control\'s context.',
+			'- "duplicate": an existing lesson below already says the same thing (give its id).',
+			'- "control_specific": it only concerns this control\'s facts or evidence.',
+			'- "conflicts_with_rules": following it would contradict the current writing rules — the rules win.',
+			'- "none": nothing actionable.',
 			'',
-			'Every assignment needs its own one-sentence reason naming the SPECIFIC shared signal (e.g.',
-			'"both require evidence of quarterly access reviews"), not a vague "similar topic".',
+			input.writingContext,
 			'',
-			'Controls to batch (number, standard/topic, requested stage(s), text):',
-			controlsBlock,
+			`Control ${input.controlNumber} (${STAGE_TITLE[input.stage]}):`,
+			input.controlText,
+			'',
+			'Reviewer feedback:',
+			input.signal,
+			'',
+			'Existing lessons:',
+			input.existingLessons.map((l) => `[${l.id}] ${l.text}`).join('\n') || '(none)',
 		].join('\n');
-
-		const { thinking, parsed, usage } = await this.generateStructured<Omit<SimilarityBatchPlan, 'thinking' | 'sharedTermsByBatch'> & { sharedTermsByBatch: { batchLabel: string; terms: string[] }[] }>(prompt, SIMILARITY_BATCH_SCHEMA, model ?? this.model);
-		const sharedTermsByBatch: Record<string, string[]> = {};
-		for (const entry of parsed.sharedTermsByBatch) sharedTermsByBatch[entry.batchLabel] = entry.terms;
-		return { thinking, plan: { thinking, batchLabels: parsed.batchLabels, sharedTermsByBatch, assignments: parsed.assignments }, usage };
+		const schema: Schema = {
+			type: Type.OBJECT,
+			properties: {
+				kind: { type: Type.STRING, enum: ['general', 'duplicate', 'control_specific', 'conflicts_with_rules', 'none'] },
+				lesson: { type: Type.STRING, description: 'For "general": the lesson. Otherwise empty.' },
+				duplicateOfId: { type: Type.STRING, description: 'For "duplicate": the existing lesson id. Otherwise empty.' },
+				appliesTo: { type: Type.STRING, enum: ['all_conclusions', 'similar_controls'], description: 'For "general": does the lesson apply to every conclusion (e.g. wording, structure, citation habits), or only to controls on a similar topic?' },
+				bothStages: { type: Type.BOOLEAN, description: 'For "general": true if it applies to Stage 1 AND Stage 2 conclusions, false if only to the stage the feedback was given on.' },
+			},
+			required: ['kind', 'lesson', 'duplicateOfId', 'appliesTo', 'bothStages'],
+		};
+		const { parsed, usage } = await this.generateStructured<{ kind: LessonVerdict; lesson: string; duplicateOfId: string; appliesTo: 'all_conclusions' | 'similar_controls'; bothStages: boolean }>(prompt, schema, model ?? this.model, false);
+		return { ...parsed, usage };
 	}
 
 	/**
-	 * Rapid Fire Phase 2 (FR-8.4): extracts discrete, control-mapped evidence facts from the
-	 * snippets retrieved for one topic batch. The "critical rule" (shared evidence usable only when
-	 * EXPLICITLY mapped to a control) is enforced by the schema requiring `controlNumbers` per fact,
-	 * not inferred from the batch as a whole — a fact the model can't attribute to a specific control
-	 * simply doesn't get one in its `controlNumbers` array, and drafting (Phase 3) only ever sees
-	 * facts actually mapped to the control it's drafting.
-	 */
-	async extractThematicEvidence(
-		topicLabel: string,
-		controlNumbers: string[],
-		snippets: { sourcePath: string; location: string; text: string }[],
-		model?: string,
-	): Promise<{ thinking: string; extraction: ThemeEvidenceExtraction; usage: GenerateContentResponse['usageMetadata'] }> {
-		const snippetsBlock = snippets.map((s) => `Source: ${s.sourcePath} (${s.location})\n${s.text}`).join('\n\n');
-		const prompt = [
-			`You are extracting evidence facts for the "${topicLabel}" topic batch, covering controls:`,
-			controlNumbers.join(', '),
-			'',
-			'From the retrieved snippets below, extract discrete facts. For EACH fact, map it ONLY to the',
-			'specific control(s) it actually supports — never every control in the batch just because they',
-			'share a topic. A fact relevant to none of these controls should simply be omitted.',
-			'',
-			'Also list, per control, anything these controls need that the snippets do NOT cover — be',
-			'specific (cite the control number). This is carried forward as an honest gap, never silently',
-			'dropped.',
-			'',
-			'Retrieved snippets:',
-			snippetsBlock || '(none retrieved)',
-		].join('\n');
-
-		const { thinking, parsed, usage } = await this.generateStructured<Omit<ThemeEvidenceExtraction, 'thinking'>>(prompt, THEME_EVIDENCE_SCHEMA, model ?? this.model);
-		return { thinking, extraction: { thinking, ...parsed }, usage };
-	}
-
-	/**
-	 * Rapid Fire Phase 3 (FR-8.5): drafts several (control, stage) conclusions in one call, each
-	 * built only from the evidence facts mapped to that specific item — never another item's facts,
-	 * even within the same batch, even though they're in the same prompt. The caller (the Rapid Fire
-	 * engine) validates the result has exactly one entry per requested item and retries only
-	 * missing/malformed ones, per FR-8.5's process.
-	 */
-	async draftConclusionsBatch(
-		items: BatchDraftItemInput[],
-		evidenceContextByItem: Record<string, string>,
-		writingRules: StageWritingRules,
-		model?: string,
-	): Promise<{ thinking: string; results: BatchDraftItemResult[]; usage: GenerateContentResponse['usageMetadata'] }> {
-		const itemsBlock = items
-			.map((it, i) => {
-				const key = `${it.controlNumber}:${it.stage}`;
-				return [
-					`[${i}] Control ${it.controlNumber} — ${it.stage}`,
-					it.controlText,
-					...(it.priorConclusion ? ['Prior conclusion (context, e.g. revising):', it.priorConclusion] : []),
-					'Evidence facts mapped to THIS item only:',
-					evidenceContextByItem[key] || '(none mapped — treat as an evidence gap, do not borrow another item\'s facts)',
-				].join('\n');
-			})
-			.join('\n\n');
-
-		const prompt = [
-			`Draft ${items.length} control/stage conclusion(s) in one pass. Each entry below is INDEPENDENT:`,
-			'build its conclusion only from the evidence facts listed under that same entry — never from',
-			'another entry\'s facts, even though they appear in the same batch below. If an item\'s facts',
-			'are thin or absent, its rating and unresolvedIssues must reflect that honestly rather than',
-			'borrowing confidence from a different item.',
-			'',
-			'CRITICAL — scope precision: address ONLY what that entry\'s own control text actually',
-			'specifies. Do NOT draw conclusions, observations, or recommendations about a',
-			'related-but-unspecified topic just because the evidence facts happen to mention it.',
-			'',
-			'CRITICAL — transparency over inference: where the mapped evidence facts do not clearly cover',
-			'a point the control requires, say so explicitly in the conclusion text (e.g. "no conclusion',
-			'can be made on X due to insufficient evidence") rather than presenting an inferred conclusion',
-			'as settled fact. A stated gap always beats a hallucinated conclusion.',
-			'',
-			'You MUST follow the writing rules below exactly for phrasing and structure.',
-			'',
-			writingRulesBlock(items.map((it) => it.stage), writingRules),
-			'',
-			'Items:',
-			itemsBlock,
-		].join('\n');
-
-		const { thinking, parsed, usage } = await this.generateStructured<{ results: BatchDraftItemResult[] }>(prompt, BATCH_DRAFT_SCHEMA, model ?? this.model);
-		return { thinking, results: parsed.results, usage };
-	}
-
-	/**
-	 * One turn of the chat agent: sends the running conversation (including earlier tool calls and
-	 * their results) plus the tool declarations, and returns the raw response so the caller can
-	 * execute any requested function calls. The model's returned `content` must be appended to the
-	 * history unchanged — it carries thought signatures Gemini needs to see on the next turn.
+	 * One turn of an agent: sends the running conversation plus the tool declarations and returns the
+	 * raw response, whose `content` must be appended to the history unchanged (it carries thought
+	 * signatures Gemini needs on the next turn). `thinkingLevel` keeps routing turns cheap; Burn Mode
+	 * and quality-sensitive work leave it unset (model default, full depth).
 	 */
 	async agentStep(
 		contents: Content[],
 		systemInstruction: string,
 		functionDeclarations: FunctionDeclaration[],
-		/** "Burn Mode" override — a more capable/expensive model id for a quality-sensitive step (QA, planning, drafting). Falls back to the regular generation model when unset. */
 		model: string = this.model,
+		thinkingLevel?: 'low' | 'high',
 	): Promise<GenerateContentResponse> {
-		return this.ai.models.generateContent({
+		const call = (level: 'low' | 'high' | undefined) => this.ai.models.generateContent({
 			model,
 			contents,
 			config: {
 				systemInstruction,
 				tools: [{ functionDeclarations }],
+				...(level ? { thinkingConfig: { thinkingLevel: level === 'low' ? ThinkingLevel.LOW : ThinkingLevel.HIGH } } : {}),
 			},
 		});
+		const level = thinkingLevel && !this.noThinkingLevel.has(model) ? thinkingLevel : undefined;
+		try {
+			return await call(level);
+		} catch (e) {
+			// Models before Gemini 3 reject `thinkingLevel` (400). Remember that and fall back to the model's default.
+			if (level && e instanceof ApiError && e.status === 400 && /thinking/i.test(e.message)) {
+				this.noThinkingLevel.add(model);
+				return call(undefined);
+			}
+			throw e;
+		}
 	}
+
+	/** Models that rejected `thinkingLevel` this session — see `agentStep`. */
+	private noThinkingLevel = new Set<string>();
 
 	/**
 	 * "Prepare session" step 0: given every control targeted by the session, organizes them into

@@ -46,9 +46,16 @@ export function canonicalField(field: ControlFieldKey, raw: string): string {
 	return text.split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').trim();
 }
 
+/** A field value as text — strings as-is, numbers/booleans stringified, anything else (absent, objects) empty. */
+export function fieldText(v: unknown): string {
+	if (typeof v === 'string') return v;
+	if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+	return '';
+}
+
 export function canonicalFields(fields: ControlFieldKey[], values: SheetFields | Record<string, unknown>): Record<string, string> {
 	const out: Record<string, string> = {};
-	for (const f of fields) out[f] = canonicalField(f, String((values as Record<string, unknown>)[f] ?? ''));
+	for (const f of fields) out[f] = canonicalField(f, fieldText((values as Record<string, unknown>)[f]));
 	return out;
 }
 
